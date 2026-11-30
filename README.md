@@ -149,3 +149,7 @@ quickshell/                 the shell (QML)      build/             pinned versi
 share/                      wallpaper, wm.json example               tests/  converter tests, Trilium mock
 docs/                       screenshot
 ```
+
+## License
+
+MIT - see [LICENSE](LICENSE). Quickshell (LGPL-3.0) and the JetBrainsMono Nerd Font (OFL-1.1) are downloaded at install time, not included here.
