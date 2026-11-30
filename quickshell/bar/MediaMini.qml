@@ -33,6 +33,7 @@ Item {
             text: mm.artist ? mm.title + " · " + mm.artist : mm.title
             color: Theme.fg2
             font.pixelSize: Theme.fontSmall + 1
+            Private {}
         }
     }
     MouseArea {

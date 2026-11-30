@@ -236,6 +236,7 @@ Card {
                         visible: card.mode === "search"
                         icon: Icons.search
                         placeholder: "Search all of Trilium"
+                        Private { active: searchField.text !== "" }
                         onAccepted: {
                             if (results.count && results.currentIndex >= 0 && results.model[results.currentIndex] && searchField.text === searchTimer.lastQuery) card.openItem(results.model[results.currentIndex]);
                             else card.doSearch(text);
@@ -305,6 +306,7 @@ Card {
                     input.onTextChanged: if (!card.loadingFields) typing.restart()
                     input.Keys.onReturnPressed: editor.forceActiveFocus()
                     input.Keys.onDownPressed: editor.forceActiveFocus()
+                    Private {}
                 }
                 Rectangle {
                     Layout.fillWidth: true
@@ -313,6 +315,7 @@ Card {
                     color: Theme.bg0h
                     border.width: 1
                     border.color: editor.activeFocus ? Theme.bg3 : "transparent"
+                    Private {}
                     Flickable {
                         id: flick
                         anchors.fill: parent
@@ -418,6 +421,7 @@ Card {
                     Layout.fillHeight: true
                     radius: Theme.radiusSmall
                     color: Theme.bg0h
+                    Private {}
                     Flickable {
                         id: vflick
                         anchors.fill: parent

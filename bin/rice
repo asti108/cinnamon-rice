@@ -22,6 +22,8 @@ rice <command>
   keys              re-apply keybindings after editing cinnamon/keybinds.json
   panel on|off      show the Cinnamon panel / let it auto-hide
   doctor            check that everything is in place
+  screenshot [FILE] [--raw]   full-screen PNG with notes, media and window titles blurred
+                    (default ~/Pictures/rice-DATE.png; --raw = no blurring)
   terminal|browser  launch your terminal / default browser (used by keybindings)
   uninstall         remove the rice completely
 EOF
@@ -372,6 +374,10 @@ case "${1:-}" in
     keys) /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" keys ;;
     panel) shift; /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" panel "${1:-off}" ;;
     doctor) cmd_doctor ;;
+    screenshot) shift
+        f=""; extra=()
+        for a in "$@"; do case "$a" in --*) extra+=("$a") ;; *) f="$a" ;; esac; done
+        exec /usr/bin/python3 "$ROOT/bin/rice-shot" "${f:-$HOME/Pictures/rice-$(date +%Y%m%d-%H%M%S).png}" "${extra[@]}" ;;
     terminal) cmd_terminal ;;
     browser) cmd_browser ;;
     uninstall) exec "$ROOT/uninstall.sh" ;;

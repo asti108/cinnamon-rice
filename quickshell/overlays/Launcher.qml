@@ -171,6 +171,7 @@ Overlay {
             Field {
                 id: field
                 Layout.fillWidth: true
+                Private { active: /^(\?|>|n\s)/.test(launcher.q) }
                 implicitHeight: 40
                 icon: Icons.search
                 fontSize: Theme.fontBig
@@ -234,8 +235,8 @@ Overlay {
                         anchors.rightMargin: 12
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
-                        Txt { width: parent.width; text: d.modelData.title; color: d.index === launcher.sel ? Theme.fg0 : Theme.fg; font.pixelSize: Theme.fontSize + 1 }
-                        Txt { width: parent.width; text: d.modelData.sub || ""; visible: text !== ""; color: Theme.fg4; font.pixelSize: Theme.fontSmall }
+                        Txt { width: parent.width; text: d.modelData.title; color: d.index === launcher.sel ? Theme.fg0 : Theme.fg; font.pixelSize: Theme.fontSize + 1; Private { active: d.modelData.kind !== "app" && d.modelData.kind !== "calc" } }
+                        Txt { width: parent.width; text: d.modelData.sub || ""; visible: text !== ""; color: Theme.fg4; font.pixelSize: Theme.fontSmall; Private { active: d.modelData.kind !== "app" && d.modelData.kind !== "calc" } }
                     }
                     MouseArea {
                         anchors.fill: parent

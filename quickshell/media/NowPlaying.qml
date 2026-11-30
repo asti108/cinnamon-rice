@@ -68,6 +68,7 @@ Item {
             Layout.alignment: np.large ? Qt.AlignHCenter : Qt.AlignTop
             source: np.p ? np.p.trackArtUrl : ""
             fallback: Icons.music
+            Private {}
         }
 
         ColumnLayout {
@@ -81,6 +82,7 @@ Item {
                 font.pixelSize: np.large ? Theme.fontBig + 2 : Theme.fontBig - 1
                 font.bold: true
                 horizontalAlignment: np.large ? Text.AlignHCenter : Text.AlignLeft
+                Private {}
             }
             Txt {
                 Layout.fillWidth: true
@@ -88,6 +90,7 @@ Item {
                 color: Theme.fg3
                 visible: text !== ""
                 horizontalAlignment: np.large ? Text.AlignHCenter : Text.AlignLeft
+                Private {}
             }
             Item { Layout.fillHeight: true; visible: !np.large }
             SeekBar {

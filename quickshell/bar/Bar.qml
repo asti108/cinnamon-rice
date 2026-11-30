@@ -47,6 +47,7 @@ PanelWindow {
                 text: Wm.title
                 color: Theme.fg3
                 font.pixelSize: Theme.fontSmall + 1
+                Private {}
             }
         }
     }

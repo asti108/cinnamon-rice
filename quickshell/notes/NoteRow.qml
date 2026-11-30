@@ -44,6 +44,7 @@ Rectangle {
             text: row.modelData.title || "Untitled"
             color: row.selected ? Theme.fg0 : Theme.fg2
             font.pixelSize: Theme.fontSmall + 1
+            Private {}
         }
         Txt {
             width: parent.width

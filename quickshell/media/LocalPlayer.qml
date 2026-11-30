@@ -40,6 +40,7 @@ Item {
                 radius: Theme.radiusSmall
                 color: Theme.bg0h
                 clip: true
+                Private { active: Player.hasVideo }
                 VideoOutput {
                     id: vo
                     anchors.fill: parent
@@ -80,6 +81,7 @@ Item {
                     color: Theme.orange
                     font.pixelSize: Theme.fontSmall
                     width: parent.width - 12
+                    Private {}
                 }
             }
 
@@ -90,6 +92,7 @@ Item {
                 color: Theme.fg0
                 font.bold: true
                 font.pixelSize: lp.large ? Theme.fontBig : Theme.fontSize
+                Private { active: Player.hasMedia }
             }
             Txt {
                 Layout.fillWidth: true
@@ -97,6 +100,7 @@ Item {
                 text: Player.trackArtist
                 color: Theme.fg3
                 font.pixelSize: Theme.fontSmall
+                Private {}
             }
 
             // ---------------------------------------------------------- seek
@@ -121,6 +125,7 @@ Item {
                 visible: lp.urlMode
                 icon: Icons.link
                 placeholder: Player.ytdlp ? "Media URL or YouTube link, Enter to play" : "Media URL (http, rtsp...), Enter to play"
+                Private { active: urlField.text !== "" }
                 onAccepted: { Player.openUrl(text); text = ""; lp.urlMode = false; }
                 input.Keys.onEscapePressed: { lp.urlMode = false; lp.forceActiveFocus(); }
             }
@@ -207,6 +212,7 @@ Item {
                             text: (row.index === Player.index && Player.playing ? Icons.play + " " : "") + row.modelData.title
                             color: row.index === Player.index ? Theme.accent : Theme.fg2
                             font.pixelSize: Theme.fontSmall
+                            Private {}
                         }
                         MouseArea { anchors.fill: parent; onClicked: Player.playIndex(row.index) }
                         IconButton { id: rm; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; icon: Icons.close; size: 20; visible: hov.hovered; onClicked: Player.removeAt(row.index) }

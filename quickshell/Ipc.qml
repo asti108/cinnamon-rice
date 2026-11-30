@@ -12,6 +12,7 @@ Scope {
         function open(): void { Shell.open("launcher"); }
         function run(): void { Shell.launcherText = ">"; Shell.open("launcher"); }
         function note(): void { Shell.launcherText = "n "; Shell.open("launcher"); }
+        function search(text: string): void { Shell.launcherText = text; Shell.open("launcher"); }
     }
     IpcHandler {
         target: "dashboard"
@@ -36,6 +37,13 @@ Scope {
     IpcHandler {
         target: "desktop"
         function toggle(): void { Shell.desktopVisible = !Shell.desktopVisible; }
+        function on(): void { Shell.desktopVisible = true; }
+        function off(): void { Shell.desktopVisible = false; }
+    }
+    IpcHandler {
+        target: "privacy"
+        // screen rectangles of personal content, for `rice screenshot`
+        function rects(): string { return Privacy.rects(); }
     }
     IpcHandler {
         target: "media"

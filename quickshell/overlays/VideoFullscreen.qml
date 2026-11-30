@@ -17,7 +17,7 @@ Overlay {
     onShownChanged: { if (shown) Player.registerOutput(vo, 3); else Player.unregisterOutput(vo); }
 
     Rectangle { anchors.fill: parent; color: "black" }
-    VideoOutput { id: vo; anchors.fill: parent; fillMode: VideoOutput.PreserveAspectFit }
+    VideoOutput { id: vo; anchors.fill: parent; fillMode: VideoOutput.PreserveAspectFit; Private {} }
 
     Timer { id: hideTimer; interval: 2500; onTriggered: vf.chrome = false }
 

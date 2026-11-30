@@ -7,7 +7,16 @@ OSDs), so nothing breaks. One command reverts everything.
 
 Theme: Gruvbox Dark (same as alacritty/LazyVim). Fonts: JetBrainsMono Nerd Font.
 
-![cinnamon-rice: desktop widgets, auto-tiling, dashboard](docs/preview.png)
+![Desktop: bar, clock, media player and Trilium notes on an empty workspace](docs/desktop.png)
+
+| Dashboard (`Super+A`) | Auto-tiling |
+|---|---|
+| ![Dashboard with calendar, media and notes](docs/dashboard.png) | ![Three tiled terminals](docs/tiling.png) |
+| **Launcher (`Super+Space`)** | **All keys (`Super+/`)** |
+| ![Launcher searching apps](docs/launcher.png) | ![Keybinding cheatsheet](docs/keys.png) |
+
+<sub>Screenshots from a real laptop, made with `rice screenshot`: note text, what is playing and
+window titles are blurred automatically. `docs/make-screenshots.sh` refreshes them.</sub>
 
 ## Install
 
@@ -106,6 +115,7 @@ rice trilium-open [NOTE_ID]    open Trilium (desktop app, or the web version)
 rice keys                      re-apply keybindings after editing cinnamon/keybinds.json
 rice panel on|off              show Cinnamon's panel / let it auto-hide (default: auto-hide)
 rice doctor                    check everything
+rice screenshot [FILE] [--raw] PNG of the screen, notes/media/window titles blurred (~/Pictures)
 rice uninstall
 ```
 
@@ -147,7 +157,7 @@ bin/rice-wm                 tiler + state daemon bin/rice-ipc       keybinding -
 cinnamon/                   rice-cinnamon (apply/restore settings), keybinds.json
 quickshell/                 the shell (QML)      build/             pinned versions and lockfiles
 share/                      wallpaper, wm.json example               tests/  converter tests, Trilium mock
-docs/                       screenshot
+docs/                       screenshots + make-screenshots.sh
 ```
 
 ## License
