@@ -754,7 +754,9 @@ def daemon_main():
                     wid = int(args[0], 0)
                 except (IndexError, ValueError):
                     return "err activate-id needs a window id"
-                if wid in self.clients:
+                c = self.clients.get(wid)
+                # only on this workspace: activating a window elsewhere makes Muffin pull it over
+                if c and c.get("desktop") in (self.current, 0xFFFFFFFF):
                     self.activate(wid)
                 return "ok"
             if op == "activate-title":

@@ -37,7 +37,7 @@ PanelWindow {
     }
 
     function grabFocus() {
-        if (!win.qwin) return;
+        if (!win.qwin || Shell.quiet) return;
         win.qwin.title = "rice-" + win.name;
         if (win.qwin.active) return;
         win.qwin.requestActivate();

@@ -14,6 +14,7 @@ Singleton {
     property bool desktopVisible: true
 
     property bool keepFocus: false       // set when an overlay closes because something new opens
+    property bool quiet: false           // screenshot runs: overlays neither take nor hand back focus
 
     function toggle(name: string): void { root.overlay = root.overlay === name ? "" : name; }
     function open(name: string): void { root.overlay = name; }
@@ -24,12 +25,13 @@ Singleton {
     // Overlays are override-redirect windows (so they also show above fullscreen apps);
     // the window manager does not focus those, so focus is set explicitly.
     function focusWindow(title: string): void {
+        if (root.quiet) return;
         if (Wm.online) Wm.command("focus-title " + title);
         else Quickshell.execDetached(["xdotool", "search", "--name", "^" + title + "$", "windowfocus"]);
     }
     function restoreFocus(): void {
         if (root.keepFocus) { root.keepFocus = false; return; }
-        if (root.overlay !== "" || !Wm.lastActiveId) return;
+        if (root.quiet || root.overlay !== "" || !Wm.lastActiveId) return;
         Wm.command("activate-id " + Wm.lastActiveId);
     }
 

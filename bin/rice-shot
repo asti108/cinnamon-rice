@@ -92,7 +92,7 @@ def main(argv):
     if rects:
         img = blur(img, rects)
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    img.save(out, optimize=True)
+    img.save(out, format="PNG", optimize=True)
     print(f"{out}  ({img.size[0]}x{img.size[1]}, {len(rects)} private area{'s' if len(rects) != 1 else ''} blurred)")
 
 

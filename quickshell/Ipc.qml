@@ -33,6 +33,8 @@ Scope {
         target: "overlay"
         function close(): void { Shell.close(); }
         function current(): string { return Shell.overlay; }
+        // for screenshot runs: overlays open without taking keyboard focus
+        function quiet(on: bool): void { Shell.quiet = on; }
     }
     IpcHandler {
         target: "desktop"

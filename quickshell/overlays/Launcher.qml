@@ -113,6 +113,14 @@ Overlay {
     }
     onQChanged: { if (!q.startsWith("?")) noteHits = []; sel = 0; recompute(); }
 
+    // DesktopEntries scans in the background on first use: start it now, and refresh the
+    // results when it finishes (or apps get installed) so the first search isn't empty
+    Component.onCompleted: DesktopEntries.applications.values.length
+    Connections {
+        target: DesktopEntries.applications
+        function onValuesChanged() { launcher.recompute(); }
+    }
+
     function activate(shift) {
         const it = results[sel];
         if (!it) return;
@@ -235,8 +243,8 @@ Overlay {
                         anchors.rightMargin: 12
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
-                        Txt { width: parent.width; text: d.modelData.title; color: d.index === launcher.sel ? Theme.fg0 : Theme.fg; font.pixelSize: Theme.fontSize + 1; Private { active: d.modelData.kind !== "app" && d.modelData.kind !== "calc" } }
-                        Txt { width: parent.width; text: d.modelData.sub || ""; visible: text !== ""; color: Theme.fg4; font.pixelSize: Theme.fontSmall; Private { active: d.modelData.kind !== "app" && d.modelData.kind !== "calc" } }
+                        Txt { width: parent.width; text: d.modelData.title; color: d.index === launcher.sel ? Theme.fg0 : Theme.fg; font.pixelSize: Theme.fontSize + 1; Private { active: ["app", "calc", "info"].indexOf(d.modelData.kind) < 0 } }
+                        Txt { width: parent.width; text: d.modelData.sub || ""; visible: text !== ""; color: Theme.fg4; font.pixelSize: Theme.fontSmall; Private { active: ["app", "calc", "info"].indexOf(d.modelData.kind) < 0 } }
                     }
                     MouseArea {
                         anchors.fill: parent
