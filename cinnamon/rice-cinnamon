@@ -1,0 +1,342 @@
+#!/usr/bin/python3
+"""Apply / revert the Cinnamon side of cinnamon-rice.
+
+  rice-cinnamon apply      settings + keybindings + applet hotkeys (journals every original value)
+  rice-cinnamon keys       keybindings only (after editing keybinds.json)
+  rice-cinnamon restore    put every journalled value back, then delete the journal
+  rice-cinnamon panel on|off   show the Cinnamon panel / auto-hide it
+  rice-cinnamon status     what is currently changed
+
+The journal (~/.local/state/rice/cinnamon-journal.json) stores the value each key had before
+the rice first touched it, so restore brings back exactly your previous setup and nothing else.
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import sys
+
+from gi.repository import Gio, GLib
+
+ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+STATE = os.path.expanduser("~/.local/state/rice")
+JOURNAL = os.path.join(STATE, "cinnamon-journal.json")
+KB_SCHEMAS = ["org.cinnamon.desktop.keybindings.wm", "org.cinnamon.desktop.keybindings.media-keys",
+              "org.cinnamon.desktop.keybindings"]
+CUSTOM_SCHEMA = "org.cinnamon.desktop.keybindings.custom-keybinding"
+CUSTOM_BASE = "/org/cinnamon/desktop/keybindings/custom-keybindings/"
+SRC = Gio.SettingsSchemaSource.get_default()
+
+
+# ------------------------------------------------------------------ journal
+def load_journal():
+    try:
+        with open(JOURNAL) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"version": 1, "gsettings": [], "json": [], "custom_created": []}
+
+
+def save_journal(j):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = JOURNAL + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(j, f, indent=1)
+    os.replace(tmp, JOURNAL)
+
+
+def schema(name):
+    return SRC.lookup(name, True)
+
+
+def has_key(name, key):
+    s = schema(name)
+    return s is not None and s.has_key(key)
+
+
+def settings(name, path=None):
+    return Gio.Settings.new_with_path(name, path) if path else Gio.Settings.new(name)
+
+
+def remember(j, name, key, path=None):
+    for e in j["gsettings"]:
+        if e["schema"] == name and e["key"] == key and e.get("path") == path:
+            return
+    s = settings(name, path)
+    j["gsettings"].append({"schema": name, "path": path, "key": key, "old": s.get_value(key).print_(True),
+                           "user_set": s.get_user_value(key) is not None})
+
+
+def set_value(j, name, key, value, path=None):
+    """Set a key (if the schema/key exists on this Cinnamon version), journalling the old value."""
+    if not has_key(name, key):
+        print(f"  skip {name} {key} (not on this Cinnamon version)")
+        return False
+    remember(j, name, key, path)
+    s = settings(name, path)
+    vtype = schema(name).get_key(key).get_value_type()
+    s.set_value(key, GLib.Variant(vtype.dup_string(), value))
+    return True
+
+
+# ------------------------------------------------------------------ accelerators
+MODS = {"super": "super", "shift": "shift", "control": "control", "primary": "control", "ctrl": "control",
+        "alt": "alt", "mod1": "alt", "mod4": "super", "meta": "meta", "hyper": "hyper"}
+
+
+def norm(acc):
+    mods = sorted({MODS.get(m.lower(), m.lower()) for m in re.findall(r"<([^>]+)>", acc)})
+    key = re.sub(r"<[^>]+>", "", acc).strip().lower()
+    return "+".join(mods + [key])
+
+
+def resolve_cmd(cmd):
+    if cmd.startswith("@"):
+        name, _, rest = cmd[1:].partition(" ")
+        cmd = os.path.join(ROOT, "bin", name) + (" " + rest if rest else "")
+    return cmd
+
+
+# ------------------------------------------------------------------ keybindings
+def apply_keys(j):
+    with open(os.path.join(ROOT, "cinnamon", "keybinds.json")) as f:
+        binds = [b for b in json.load(f)["bindings"] if not b.get("info")]
+    ours = {}
+    for b in binds:
+        for k in b["keys"]:
+            ours[norm(k)] = b
+    targets = {(("org.cinnamon.desktop.keybindings.wm" if "wm" in b else "org.cinnamon.desktop.keybindings.media-keys"),
+                b.get("wm") or b.get("media")) for b in binds if "wm" in b or "media" in b}
+
+    # 1. free our accelerators wherever Cinnamon (or another custom binding) uses them
+    for sname in KB_SCHEMAS:
+        sch = schema(sname)
+        if not sch:
+            continue
+        s = settings(sname)
+        for key in sch.list_keys():
+            if sch.get_key(key).get_value_type().dup_string() != "as" or key == "custom-list":
+                continue
+            cur = list(s.get_strv(key))
+            keep = [a for a in cur if norm(a) not in ours]
+            if keep != cur and (sname, key) not in targets:
+                set_value(j, sname, key, keep)
+                print(f"  freed {', '.join(a for a in cur if a not in keep)} from {key}")
+    kb = settings("org.cinnamon.desktop.keybindings")
+    custom = list(kb.get_strv("custom-list"))
+    for name in custom:
+        if name.startswith("rice") or name == "__dummy__":
+            continue
+        path = CUSTOM_BASE + name + "/"
+        cs = settings(CUSTOM_SCHEMA, path)
+        cur = list(cs.get_strv("binding"))
+        keep = [a for a in cur if norm(a) not in ours]
+        if keep != cur:
+            set_value(j, CUSTOM_SCHEMA, "binding", keep, path)
+            print(f"  freed {', '.join(a for a in cur if a not in keep)} from your custom shortcut '{cs.get_string('name')}'")
+
+    # 2. Cinnamon actions: add our keys to the action's own defaults
+    for b in binds:
+        if "wm" not in b and "media" not in b:
+            continue
+        sname = "org.cinnamon.desktop.keybindings.wm" if "wm" in b else "org.cinnamon.desktop.keybindings.media-keys"
+        key = b.get("wm") or b.get("media")
+        if not has_key(sname, key):
+            print(f"  skip {key} (not on this Cinnamon version)")
+            continue
+        cur = [a for a in settings(sname).get_strv(key) if norm(a) not in ours or norm(a) in map(norm, b["keys"])]
+        new = cur + [k for k in b["keys"] if norm(k) not in map(norm, cur)]
+        if new != list(settings(sname).get_strv(key)):
+            set_value(j, sname, key, new)
+
+    # 3. our custom keybindings (rice00, rice01, ...): drop old ones, write current ones
+    if "custom-list" not in [e["key"] for e in j["gsettings"] if e["schema"] == "org.cinnamon.desktop.keybindings"]:
+        remember(j, "org.cinnamon.desktop.keybindings", "custom-list")
+    for name in [c for c in custom if c.startswith("rice")]:
+        settings(CUSTOM_SCHEMA, CUSTOM_BASE + name + "/").reset("name")
+        for k in ("command", "binding"):
+            settings(CUSTOM_SCHEMA, CUSTOM_BASE + name + "/").reset(k)
+    custom = [c for c in custom if not c.startswith("rice")]
+    created = []
+    for i, b in enumerate(x for x in binds if "cmd" in x):
+        name = f"rice{i:02d}"
+        cs = settings(CUSTOM_SCHEMA, CUSTOM_BASE + name + "/")
+        cs.set_string("name", "rice: " + b["desc"])
+        cs.set_string("command", resolve_cmd(b["cmd"]))
+        cs.set_strv("binding", b["keys"])
+        created.append(name)
+    kb.set_strv("custom-list", custom + created)
+    j["custom_created"] = created
+    print(f"  {len(created)} custom shortcuts, {len(targets)} Cinnamon actions bound")
+
+
+# ------------------------------------------------------------------ applets
+def applet_hotkeys(j):
+    """Grouped window list grabs Super+1..9 for pinned apps - those keys switch workspaces here."""
+    for f in glob.glob(os.path.expanduser("~/.config/cinnamon/spices/grouped-window-list@cinnamon.org/*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        opt = d.get("super-num-hotkeys")
+        if isinstance(opt, dict) and opt.get("value") is True:
+            if not any(e["file"] == f and e["key"] == "super-num-hotkeys" for e in j["json"]):
+                j["json"].append({"file": f, "key": "super-num-hotkeys", "old": True})
+            opt["value"] = False
+            tmp = f + ".rice-tmp"
+            with open(tmp, "w") as fh:
+                json.dump(d, fh, indent=4)
+            os.replace(tmp, f)
+            print(f"  turned off Super+number hotkeys of the window list ({os.path.basename(f)})")
+
+
+# ------------------------------------------------------------------ settings
+def first_existing(names, dirs):
+    for n in names:
+        for d in dirs:
+            if os.path.isdir(os.path.join(d, n)):
+                return n
+    return None
+
+
+def panel_ids():
+    try:
+        return [p.split(":")[0] for p in settings("org.cinnamon").get_strv("panels-enabled")]
+    except Exception:
+        return []
+
+
+def set_panel(j, visible):
+    ids = panel_ids()
+    if ids:
+        set_value(j, "org.cinnamon", "panels-autohide", [f"{i}:{'false' if visible else 'true'}" for i in ids])
+
+
+def apply_settings(j):
+    themes = ["/usr/share/themes", os.path.expanduser("~/.themes"), os.path.expanduser("~/.local/share/themes")]
+    icons = ["/usr/share/icons", os.path.expanduser("~/.icons"), os.path.expanduser("~/.local/share/icons")]
+    gtk = first_existing(["Mint-Y-Dark-Orange", "Mint-Y-Dark-Sand", "Mint-Y-Dark"], themes)
+    shell = first_existing(["Mint-Y-Dark-Orange", "Mint-Y-Dark-Sand", "Mint-Y-Dark"], themes)
+    icon = first_existing(["Mint-Y-Orange", "Mint-Y-Sand", "Mint-Y"], icons)
+    if gtk:
+        set_value(j, "org.cinnamon.desktop.interface", "gtk-theme", gtk)
+        set_value(j, "org.cinnamon.desktop.wm.preferences", "theme", gtk)
+        set_value(j, "org.gnome.desktop.interface", "gtk-theme", gtk)
+    if shell and os.path.isdir(f"/usr/share/themes/{shell}/cinnamon"):
+        set_value(j, "org.cinnamon.theme", "name", shell)
+    if icon:
+        set_value(j, "org.cinnamon.desktop.interface", "icon-theme", icon)
+        set_value(j, "org.gnome.desktop.interface", "icon-theme", icon)
+    if has_key("org.x.apps.portal", "color-scheme"):
+        set_value(j, "org.x.apps.portal", "color-scheme", "prefer-dark")
+    wall = os.path.join(ROOT, "share", "wallpaper.jpg")
+    if os.path.exists(wall):
+        set_value(j, "org.cinnamon.desktop.background", "picture-uri", "file://" + wall)
+        set_value(j, "org.cinnamon.desktop.background", "picture-options", "zoom")
+    # workspaces 1-10 like Hyprland, no OSD popup (the bar shows it)
+    set_value(j, "org.cinnamon.desktop.wm.preferences", "num-workspaces", 10)
+    if has_key("org.cinnamon", "number-workspaces"):
+        set_value(j, "org.cinnamon", "number-workspaces", 10)
+    set_value(j, "org.cinnamon", "workspace-osd-visible", False)
+    set_value(j, "org.cinnamon.muffin", "dynamic-workspaces", False)
+    # tiling is done by rice-wm: keep Muffin's own snapping out of its way
+    set_value(j, "org.cinnamon.muffin", "edge-tiling", False)
+    set_value(j, "org.cinnamon.muffin", "auto-maximize", False)
+    set_value(j, "org.cinnamon.desktop.wm.preferences", "mouse-button-modifier", "<Super>")
+    # no desktop icons on top of the widgets
+    if has_key("org.nemo.desktop", "desktop-layout"):
+        set_value(j, "org.nemo.desktop", "desktop-layout", "false::false")
+    elif has_key("org.nemo.desktop", "show-desktop-icons"):
+        set_value(j, "org.nemo.desktop", "show-desktop-icons", False)
+    set_panel(j, visible=False)
+
+
+# ------------------------------------------------------------------ restore
+def restore():
+    j = load_journal()
+    if not j["gsettings"] and not j["json"]:
+        print("Nothing to restore.")
+        return 0
+    kb = settings("org.cinnamon.desktop.keybindings")
+    for name in [c for c in kb.get_strv("custom-list") if c.startswith("rice")]:
+        cs = settings(CUSTOM_SCHEMA, CUSTOM_BASE + name + "/")
+        for k in ("name", "command", "binding"):
+            cs.reset(k)
+    failed = 0
+    for e in reversed(j["gsettings"]):
+        try:
+            s = settings(e["schema"], e.get("path"))
+            if e.get("user_set") is False:
+                s.reset(e["key"])
+            else:
+                s.set_value(e["key"], GLib.Variant.parse(None, e["old"], None, None))
+        except Exception as ex:
+            failed += 1
+            print(f"  could not restore {e['schema']} {e['key']}: {ex}")
+    for e in j["json"]:
+        try:
+            with open(e["file"]) as fh:
+                d = json.load(fh)
+            if isinstance(d.get(e["key"]), dict):
+                d[e["key"]]["value"] = e["old"]
+                with open(e["file"] + ".rice-tmp", "w") as fh:
+                    json.dump(d, fh, indent=4)
+                os.replace(e["file"] + ".rice-tmp", e["file"])
+        except Exception as ex:
+            failed += 1
+            print(f"  could not restore {e['file']}: {ex}")
+    Gio.Settings.sync()
+    if failed:
+        print(f"{failed} values could not be restored; journal kept at {JOURNAL}")
+        return 1
+    os.remove(JOURNAL)
+    print("Cinnamon settings restored to how they were before the rice.")
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    # one at a time (e.g. two `rice enable` racing): the journal must only ever hold the values from
+    # before the rice, so it is read after taking the lock
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(os.path.join(STATE, ".cinnamon.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    j = load_journal()
+    if cmd == "apply":
+        print("Applying Cinnamon settings…")
+        apply_settings(j)
+        save_journal(j)
+        applet_hotkeys(j)
+        save_journal(j)
+        print("Applying keybindings…")
+        apply_keys(j)
+        save_journal(j)
+        Gio.Settings.sync()
+        return 0
+    if cmd == "keys":
+        apply_keys(j)
+        save_journal(j)
+        Gio.Settings.sync()
+        return 0
+    if cmd == "panel":
+        on = len(argv) > 2 and argv[2] in ("on", "show", "visible")
+        set_panel(j, visible=on)
+        save_journal(j)
+        Gio.Settings.sync()
+        print("Cinnamon panel " + ("visible" if on else "auto-hidden (move the mouse to the bottom edge)"))
+        return 0
+    if cmd == "restore":
+        return restore()
+    if cmd == "status":
+        print(f"{len(j['gsettings'])} settings and {len(j['json'])} applet options changed by the rice")
+        for e in j["gsettings"]:
+            print(f"  {e['schema']}{' ' + e['path'] if e.get('path') else ''} {e['key']}  (was {e['old']})")
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

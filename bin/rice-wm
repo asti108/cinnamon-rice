@@ -1,0 +1,1107 @@
+#!/usr/bin/python3
+"""rice-wm - Hyprland-style auto-tiling and desktop state daemon for Cinnamon (Muffin, X11).
+
+Runs next to Cinnamon's own window manager and only talks EWMH to it, so Cinnamon
+keeps doing everything it normally does. It
+  * tiles normal windows per workspace and monitor (layouts: tall, grid, monocle),
+  * publishes workspace / active-window state to the Quickshell bar over a unix socket,
+  * takes commands from the same socket (keybindings call `rice-wm <command>`).
+
+Usage:  rice-wm daemon            run the daemon (started from autostart)
+        rice-wm <command...>      send a command, e.g. `rice-wm focus left`
+Commands: focus|swap left|right|up|down, promote, float, pause, retile,
+          layout next|tall|grid|monocle, ratio +0.05|-0.05, workspace N,
+          movetoworkspace N, activate-title TITLE, focus-title TITLE, activate-id WID,
+          reload, state, quit
+"""
+import json
+import math
+import os
+import select
+import socket
+import sys
+import time
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/rice-{os.getuid()}"
+SOCK_PATH = os.path.join(RUNTIME_DIR, "rice-wm.sock")
+CONFIG_PATH = os.path.expanduser(os.environ.get("RICE_WM_CONFIG", "~/.config/rice/wm.json"))
+STATE_PATH = os.path.expanduser("~/.local/state/rice/wm-state.json")
+
+DEFAULT_CONFIG = {
+    "enabled": True,              # tiling on at start (rice-wm pause toggles at runtime)
+    "gaps_outer": 10,
+    "gaps_inner": 8,
+    "master_ratio": 0.55,
+    "default_layout": "tall",     # tall | grid | monocle
+    "new_is_master": False,
+    "unmaximize_new_windows": True,
+    # WM_CLASS (instance or class, case-insensitive) that always float
+    "float_classes": [
+        "zenity", "yad", "pavucontrol", "gnome-calculator", "blueman-manager",
+        "nm-connection-editor", "gcr-prompter", "polkit-gnome-authentication-agent-1",
+        "gnome-screenshot", "xdg-desktop-portal-gtk", "file-roller", "galculator",
+        "cinnamon-settings-daemon", "quickshell", "org.quickshell", "pinentry",
+        "gnome-font-viewer", "org.gnome.characters",
+    ],
+    # case-insensitive substrings of the window title that always float
+    "float_titles": ["picture-in-picture", "obraz w obrazie"],
+}
+
+# ----------------------------------------------------------------------------- client CLI
+
+def client_main(argv):
+    cmd = " ".join(argv).strip()
+    if not cmd:
+        print(__doc__.strip())
+        return 2
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect(SOCK_PATH)
+        s.sendall((cmd + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+    except (OSError, socket.timeout) as e:
+        print(f"rice-wm: daemon not reachable ({e})", file=sys.stderr)
+        return 1
+    out = data.decode(errors="replace").strip()
+    if out and out != "ok":
+        print(out)
+    return 0 if not out.startswith("err") else 1
+
+
+# ----------------------------------------------------------------------------- daemon
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def daemon_main():
+    from Xlib import X, Xatom, display, error, protocol  # noqa: F401
+    from Xlib.ext import randr  # noqa: F401  (registers xrandr_* methods)
+
+    class WM:
+        STATE_ATOMS = ("_NET_WM_STATE_HIDDEN", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_VERT",
+                       "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STICKY",
+                       "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_MODAL", "_NET_WM_STATE_DEMANDS_ATTENTION",
+                       "_NET_WM_STATE_BELOW")
+
+        def __init__(self):
+            self.d = display.Display()
+            self.d.set_error_handler(lambda *a, **k: None)   # windows vanish all the time; ignore async errors
+            self.root = self.d.screen().root
+            self.A = {}
+            self.cfg = dict(DEFAULT_CONFIG)
+            self.load_config()
+            self.persist = {"layouts": {}, "ratios": {}, "paused": not self.cfg["enabled"]}
+            self.load_persist()
+            self.paused = bool(self.persist.get("paused", False))
+            self.clients = {}          # wid -> dict
+            self.order = {}            # desktop -> [wid] tiling order (master first)
+            self.user_float = set()
+            self.user_tile = set()     # windows forced into tiling despite a float rule
+            self.slot = {}             # wid -> (desktop, index) it had before leaving the tiling (minimize etc.)
+            self.targets = {}          # wid -> (x, y, w, h) frame rect we last asked for
+            self.retries = {}          # wid -> count of snap-back attempts for current target
+            self.check_due = {}        # wid -> time to verify geometry after a ConfigureNotify
+            self.dirty = set()         # desktops needing a retile
+            self.dirty_at = 0.0
+            self.last_time = X.CurrentTime
+            self.subscribers = []
+            self.deferred = []         # X events read while waiting for a timestamp
+            self.conns = {}            # sock -> buffer
+            self.last_state = None
+            self.current = 0
+            self.ndesk = 1
+            self.active = 0
+            self.workareas = []
+            self.monitors = []
+            self.root.change_attributes(event_mask=X.PropertyChangeMask | X.StructureNotifyMask)
+            try:
+                self.root.xrandr_select_input(randr.RRScreenChangeNotifyMask)
+            except Exception:
+                pass
+            self.read_root()
+            self.last_time = self.server_time()
+            self.sync_clients(initial=True)
+            self.mark_all_dirty()
+
+        def server_time(self):
+            """Current X server time, via a property change on a private window."""
+            try:
+                w = self.root.create_window(-10, -10, 1, 1, 0, X.CopyFromParent, event_mask=X.PropertyChangeMask,
+                                            override_redirect=True)
+                a = self.atom("_RICE_WM_TIME")
+                w.change_property(a, Xatom.STRING, 8, b"t")
+                self.d.flush()
+                deadline = time.monotonic() + 0.5
+                t = X.CurrentTime
+                while time.monotonic() < deadline:
+                    if self.d.pending_events():
+                        ev = self.d.next_event()
+                        if ev.type == X.PropertyNotify and ev.window.id == w.id:
+                            t = ev.time
+                            break
+                        self.deferred.append(ev)   # handled by the main loop, never dropped
+                    else:
+                        time.sleep(0.005)
+                w.destroy()
+                self.d.flush()
+                return t
+            except Exception:
+                return X.CurrentTime
+
+        # ---------------------------------------------------------------- utilities
+        def atom(self, name):
+            a = self.A.get(name)
+            if a is None:
+                a = self.A[name] = self.d.intern_atom(name)
+            return a
+
+        def prop(self, win, name, ptype=X.AnyPropertyType):
+            try:
+                p = win.get_full_property(self.atom(name), ptype)
+            except error.XError:
+                return None
+            except Exception:
+                return None
+            return p.value if p is not None else None
+
+        def win(self, wid):
+            return self.d.create_resource_object("window", wid)
+
+        def load_config(self):
+            try:
+                with open(CONFIG_PATH) as f:
+                    user = json.load(f)
+                if isinstance(user, dict):
+                    self.cfg.update(user)
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                log("config error, using defaults:", e)
+            self.cfg["float_classes"] = [c.lower() for c in self.cfg.get("float_classes", [])]
+            self.cfg["float_titles"] = [t.lower() for t in self.cfg.get("float_titles", [])]
+
+        def load_persist(self):
+            try:
+                with open(STATE_PATH) as f:
+                    p = json.load(f)
+                if isinstance(p, dict):
+                    self.persist.update(p)
+            except Exception:
+                pass
+
+        def save_persist(self):
+            self.persist["paused"] = self.paused
+            try:
+                os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+                tmp = STATE_PATH + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(self.persist, f)
+                os.replace(tmp, STATE_PATH)
+            except Exception as e:
+                log("could not save state:", e)
+
+        def layout_of(self, desk):
+            lay = self.persist["layouts"].get(str(desk), self.cfg["default_layout"])
+            return lay if lay in ("tall", "grid", "monocle") else "tall"
+
+        def ratio_of(self, desk):
+            try:
+                r = float(self.persist["ratios"].get(str(desk), self.cfg["master_ratio"]))
+            except (TypeError, ValueError):
+                r = 0.55
+            return min(0.85, max(0.15, r))
+
+        def send_root_msg(self, win, name, data):
+            data = (list(data) + [0, 0, 0, 0, 0])[:5]
+            ev = protocol.event.ClientMessage(window=win, client_type=self.atom(name), data=(32, data))
+            self.root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+
+        # ---------------------------------------------------------------- root state
+        def read_root(self):
+            v = self.prop(self.root, "_NET_CURRENT_DESKTOP")
+            self.current = int(v[0]) if v else 0
+            v = self.prop(self.root, "_NET_NUMBER_OF_DESKTOPS")
+            self.ndesk = int(v[0]) if v else 1
+            v = self.prop(self.root, "_NET_ACTIVE_WINDOW")
+            self.active = int(v[0]) if v else 0
+            v = self.prop(self.root, "_NET_WORKAREA")
+            self.workareas = [tuple(int(x) for x in v[i:i + 4]) for i in range(0, len(v) - 3, 4)] if v else []
+            self.read_monitors()
+
+        def read_monitors(self):
+            mons = []
+            try:
+                r = self.root.xrandr_get_monitors(True)
+                for m in r.monitors:
+                    mons.append((int(m.x), int(m.y), int(m.width_in_pixels), int(m.height_in_pixels)))
+            except Exception:
+                pass
+            if not mons:
+                g = self.root.get_geometry()
+                mons = [(0, 0, int(g.width), int(g.height))]
+            self.monitors = mons
+
+        def desktop_names(self):
+            v = self.prop(self.root, "_NET_DESKTOP_NAMES")
+            names = []
+            if isinstance(v, (bytes, str)):
+                raw = v.encode() if isinstance(v, str) else v
+                names = [n.decode("utf-8", "replace") for n in raw.split(b"\0")]
+            names = names[: self.ndesk]
+            while len(names) < self.ndesk:
+                names.append(str(len(names) + 1))
+            return names
+
+        # ---------------------------------------------------------------- clients
+        def read_client(self, wid, c=None):
+            w = self.win(wid)
+            if c is None:
+                c = {"wid": wid, "new": True}
+                try:
+                    w.change_attributes(event_mask=X.PropertyChangeMask | X.StructureNotifyMask)
+                except error.XError:
+                    return None
+            types = self.prop(w, "_NET_WM_WINDOW_TYPE") or []
+            names = set()
+            for t in types:
+                try:
+                    names.add(self.d.get_atom_name(int(t)))
+                except Exception:
+                    pass
+            c["types"] = names
+            st = self.prop(w, "_NET_WM_STATE") or []
+            stn = set()
+            for t in st:
+                for n in self.STATE_ATOMS:
+                    if self.A.get(n) == int(t) or self.atom(n) == int(t):
+                        stn.add(n)
+            c["state"] = stn
+            v = self.prop(w, "_NET_WM_DESKTOP")
+            c["desktop"] = int(v[0]) if v else self.current
+            try:
+                tf = w.get_wm_transient_for()
+                c["transient"] = bool(tf) and int(tf.id) not in (0, self.root.id)
+            except Exception:
+                c["transient"] = False
+            try:
+                cls = w.get_wm_class() or ("", "")
+            except Exception:
+                cls = ("", "")
+            c["instance"], c["class"] = (cls[0] or ""), (cls[1] or "")
+            c["title"] = self.title_of(w)
+            try:
+                h = w.get_wm_normal_hints()
+                fixed = bool(h and h.min_width and h.min_height and h.min_width == h.max_width
+                             and h.min_height == h.max_height)
+                c["inc"] = (max(1, int(getattr(h, "width_inc", 1) or 1)), max(1, int(getattr(h, "height_inc", 1) or 1))) if h else (1, 1)
+            except Exception:
+                fixed, c["inc"] = False, (1, 1)
+            c["fixed"] = fixed
+            try:
+                hints = w.get_wm_hints()
+                c["urgent"] = bool(hints and (hints.flags & 256))  # XUrgencyHint
+            except Exception:
+                c["urgent"] = False
+            return c
+
+        def title_of(self, w):
+            v = self.prop(w, "_NET_WM_NAME")
+            if v is None:
+                v = self.prop(w, "WM_NAME")
+            if isinstance(v, bytes):
+                v = v.decode("utf-8", "replace")
+            return v or ""
+
+        def is_normal(self, c):
+            t = c["types"]
+            if not t:
+                return not c["transient"]
+            return "_NET_WM_WINDOW_TYPE_NORMAL" in t and not ({"_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_UTILITY",
+                                                                 "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_DOCK",
+                                                                 "_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_TOOLBAR",
+                                                                 "_NET_WM_WINDOW_TYPE_MENU"} & t)
+
+        def rule_float(self, c):
+            if c["instance"].lower() in self.cfg["float_classes"] or c["class"].lower() in self.cfg["float_classes"]:
+                return True
+            tl = c["title"].lower()
+            return any(s and s in tl for s in self.cfg["float_titles"])
+
+        def listed(self, c):
+            """Belongs in the tiling order (keeps its slot while minimized/maximized/fullscreen)."""
+            return (self.is_normal(c) and not c["transient"] and not c["fixed"]
+                    and c["wid"] not in self.user_float
+                    and (c["wid"] in self.user_tile or not self.rule_float(c))
+                    and c["desktop"] != 0xFFFFFFFF
+                    and not ({"_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STICKY", "_NET_WM_STATE_MODAL",
+                              "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_BELOW"} & c["state"]))
+
+        def tileable(self, c):
+            """Listed and currently laid out."""
+            s = c["state"]
+            return (self.listed(c)
+                    and "_NET_WM_STATE_HIDDEN" not in s and "_NET_WM_STATE_FULLSCREEN" not in s
+                    and not ("_NET_WM_STATE_MAXIMIZED_VERT" in s and "_NET_WM_STATE_MAXIMIZED_HORZ" in s))
+
+        def tiled(self, desk):
+            return [w for w in self.order.get(desk, []) if w in self.clients and self.tileable(self.clients[w])]
+
+        def sync_clients(self, initial=False):
+            v = self.prop(self.root, "_NET_CLIENT_LIST") or []
+            ids = [int(x) for x in v]
+            idset = set(ids)
+            for wid in list(self.clients):
+                if wid not in idset:
+                    c = self.clients.pop(wid)
+                    self.drop_from_order(wid)
+                    self.dirty.add(c.get("desktop", self.current))
+                    self.targets.pop(wid, None)
+                    self.retries.pop(wid, None)
+                    self.check_due.pop(wid, None)
+                    self.user_float.discard(wid)
+                    self.user_tile.discard(wid)
+                    self.slot.pop(wid, None)
+            for wid in ids:
+                if wid not in self.clients:
+                    c = self.read_client(wid)
+                    if c is None:
+                        continue
+                    self.clients[wid] = c
+                    if not initial:
+                        self.on_new_window(c)
+                    self.place_in_order(c, initial=initial)
+                    self.dirty.add(c["desktop"])
+
+        def on_new_window(self, c):
+            s = c["state"]
+            if (self.cfg.get("unmaximize_new_windows", True) and not self.paused and self.is_normal(c)
+                    and "_NET_WM_STATE_MAXIMIZED_VERT" in s and "_NET_WM_STATE_MAXIMIZED_HORZ" in s
+                    and not c["transient"] and not self.rule_float(c)):
+                self.set_state(c["wid"], 0, "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ")
+                c["state"] = s - {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"}
+
+        def drop_from_order(self, wid):
+            for lst in self.order.values():
+                if wid in lst:
+                    lst.remove(wid)
+
+        def place_in_order(self, c, initial=False):
+            wid = c["wid"]
+            want = self.listed(c)
+            cur_desk = None
+            for dk, lst in self.order.items():
+                if wid in lst:
+                    cur_desk = dk
+            if want and cur_desk == c["desktop"]:
+                return
+            if cur_desk is not None:
+                self.slot[wid] = (cur_desk, self.order[cur_desk].index(wid))
+                self.order[cur_desk].remove(wid)
+                self.dirty.add(cur_desk)
+            if want:
+                lst = self.order.setdefault(c["desktop"], [])
+                prev = self.slot.pop(wid, None)
+                if prev and prev[0] == c["desktop"]:
+                    lst.insert(min(prev[1], len(lst)), wid)       # back where it was
+                elif self.cfg.get("new_is_master") and not initial and not prev:
+                    lst.insert(0, wid)
+                else:
+                    lst.append(wid)
+                self.dirty.add(c["desktop"])
+
+        def set_state(self, wid, action, a1, a2=None):
+            # action: 0 remove, 1 add, 2 toggle
+            self.send_root_msg(self.win(wid), "_NET_WM_STATE",
+                               [action, self.atom(a1), self.atom(a2) if a2 else 0, 2, 0])
+
+        # ---------------------------------------------------------------- geometry
+        def extents(self, wid):
+            w = self.win(wid)
+            fe = self.prop(w, "_NET_FRAME_EXTENTS") or [0, 0, 0, 0]
+            ge = self.prop(w, "_GTK_FRAME_EXTENTS") or [0, 0, 0, 0]
+            fe = [int(x) for x in list(fe)[:4]] + [0] * (4 - len(fe))
+            ge = [int(x) for x in list(ge)[:4]] + [0] * (4 - len(ge))
+            return fe, ge   # left, right, top, bottom
+
+        def frame_rect(self, wid):
+            """Visible frame rectangle of a client in root coordinates (None if unknown)."""
+            try:
+                w = self.win(wid)
+                g = w.get_geometry()
+                t = self.root.translate_coords(w, 0, 0)
+            except Exception:
+                return None
+            fe, ge = self.extents(wid)
+            x = int(t.x) - fe[0] + ge[0]
+            y = int(t.y) - fe[2] + ge[2]
+            return (x, y, int(g.width) + fe[0] + fe[1] - ge[0] - ge[1], int(g.height) + fe[2] + fe[3] - ge[2] - ge[3])
+
+        def move_resize(self, wid, rect):
+            x, y, w, h = rect
+            fe, ge = self.extents(wid)
+            cx = x + fe[0] - ge[0]
+            cy = y + fe[2] - ge[2]
+            cw = max(1, w - fe[0] - fe[1] + ge[0] + ge[1])
+            ch = max(1, h - fe[2] - fe[3] + ge[2] + ge[3])
+            # gravity 10 = StaticGravity (x/y address the client window), flags x|y|w|h, source=pager
+            self.send_root_msg(self.win(wid), "_NET_MOVERESIZE_WINDOW",
+                               [10 | (0xF << 8) | (2 << 12), cx, cy, cw, ch])
+
+        def monitor_areas(self, desk):
+            wa = self.workareas[desk] if desk < len(self.workareas) else None
+            areas = []
+            for (mx, my, mw, mh) in self.monitors:
+                x1, y1, x2, y2 = mx, my, mx + mw, my + mh
+                if wa:
+                    x1, y1 = max(x1, wa[0]), max(y1, wa[1])
+                    x2, y2 = min(x2, wa[0] + wa[2]), min(y2, wa[1] + wa[3])
+                # struts of X dock windows (our bars) that touch this monitor
+                for c in self.clients.values():
+                    if "_NET_WM_WINDOW_TYPE_DOCK" not in c["types"]:
+                        continue
+                    sp = self.prop(self.win(c["wid"]), "_NET_WM_STRUT_PARTIAL")
+                    if not sp or len(sp) < 12:
+                        continue
+                    sp = [int(v) for v in sp]
+                    left, right, top, bottom = sp[0:4]
+                    sw = self.root.get_geometry()
+                    W, H = int(sw.width), int(sw.height)
+                    if top and sp[8] < mx + mw and sp[9] >= mx:
+                        y1 = max(y1, top)
+                    if bottom and sp[10] < mx + mw and sp[11] >= mx:
+                        y2 = min(y2, H - bottom)
+                    if left and sp[4] < my + mh and sp[5] >= my:
+                        x1 = max(x1, left)
+                    if right and sp[6] < my + mh and sp[7] >= my:
+                        x2 = min(x2, W - right)
+                if x2 - x1 > 50 and y2 - y1 > 50:
+                    areas.append((x1, y1, x2 - x1, y2 - y1))
+                else:
+                    areas.append((mx, my, mw, mh))
+            return areas
+
+        def monitor_index(self, rect):
+            if not rect:
+                return 0
+            cx, cy = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
+            best, bestd = 0, None
+            for i, (mx, my, mw, mh) in enumerate(self.monitors):
+                if mx <= cx < mx + mw and my <= cy < my + mh:
+                    return i
+                dx = max(mx - cx, 0, cx - (mx + mw))
+                dy = max(my - cy, 0, cy - (my + mh))
+                dd = dx * dx + dy * dy
+                if bestd is None or dd < bestd:
+                    best, bestd = i, dd
+            return best
+
+        @staticmethod
+        def compute(area, n, layout, ratio, outer, inner):
+            x, y, w, h = area
+            x, y, w, h = x + outer, y + outer, w - 2 * outer, h - 2 * outer
+            if n <= 0:
+                return []
+            if layout == "monocle" or n == 1:
+                return [(x, y, w, h)] * n
+            if layout == "grid":
+                cols = int(math.ceil(math.sqrt(n)))
+                rows = int(math.ceil(n / cols))
+                rects = []
+                rh = (h - inner * (rows - 1)) / rows
+                i = 0
+                for r in range(rows):
+                    in_row = min(cols, n - i)
+                    cw = (w - inner * (in_row - 1)) / in_row
+                    for col in range(in_row):
+                        rects.append((round(x + col * (cw + inner)), round(y + r * (rh + inner)), round(cw), round(rh)))
+                        i += 1
+                return rects
+            mw = round((w - inner) * ratio)
+            rects = [(x, y, mw, h)]
+            sx, sw = x + mw + inner, w - mw - inner
+            k = n - 1
+            sh = (h - inner * (k - 1)) / k
+            for i in range(k):
+                rects.append((sx, round(y + i * (sh + inner)), sw, round(sh)))
+            return rects
+
+        def groups(self, desk):
+            """{monitor_index: [wid,...]} in tiling order for a desktop."""
+            out = {}
+            for wid in self.tiled(desk):
+                r = self.targets.get(wid) or self.frame_rect(wid)
+                out.setdefault(self.monitor_index(r), []).append(wid)
+            return out
+
+        def retile(self, desk):
+            if self.paused:
+                return
+            lst = self.tiled(desk)
+            if not lst:
+                return
+            areas = self.monitor_areas(desk)
+            layout, ratio = self.layout_of(desk), self.ratio_of(desk)
+            go, gi = int(self.cfg["gaps_outer"]), int(self.cfg["gaps_inner"])
+            for mi, wids in self.groups(desk).items():
+                area = areas[mi] if mi < len(areas) else areas[0]
+                rects = self.compute(area, len(wids), layout, ratio, go, gi)
+                for wid, rect in zip(wids, rects):
+                    if self.targets.get(wid) != rect:
+                        self.retries[wid] = 0
+                    self.targets[wid] = rect
+                    cur = self.frame_rect(wid)
+                    if cur and all(abs(a - b) <= 1 for a, b in zip(cur, rect)):
+                        continue
+                    self.move_resize(wid, rect)
+            if layout == "monocle" and desk == self.current and self.active in lst:
+                self.raise_win(self.active)
+
+        def raise_win(self, wid):
+            try:
+                self.win(wid).configure(stack_mode=X.Above)
+            except Exception:
+                pass
+
+        def mark_all_dirty(self):
+            for dk in list(self.order):
+                self.dirty.add(dk)
+
+        # ---------------------------------------------------------------- geometry verification
+        def verify(self, wid):
+            if self.paused or wid not in self.targets or wid not in self.clients:
+                return
+            c = self.clients[wid]
+            if not self.tileable(c):
+                return
+            try:
+                ptr = self.root.query_pointer()
+                if ptr.mask & (X.Button1Mask | X.Button2Mask | X.Button3Mask):
+                    self.check_due[wid] = time.monotonic() + 0.4
+                    return
+            except Exception:
+                pass
+            cur = self.frame_rect(wid)
+            tgt = self.targets[wid]
+            if not cur:
+                return
+            ix, iy = c.get("inc", (1, 1))
+            ok_pos = abs(cur[0] - tgt[0]) <= 3 and abs(cur[1] - tgt[1]) <= 3
+            ok_size = abs(cur[2] - tgt[2]) <= max(3, ix + 2) and abs(cur[3] - tgt[3]) <= max(3, iy + 2)
+            if ok_pos and ok_size:
+                return
+            desk = c["desktop"]
+            # Dragged onto another tiled window's slot -> swap the two (Hyprland-like drag to swap)
+            if not ok_pos:
+                cx, cy = cur[0] + cur[2] / 2, cur[1] + cur[3] / 2
+                for other in self.tiled(desk):
+                    if other == wid:
+                        continue
+                    r = self.targets.get(other)
+                    if r and r[0] <= cx < r[0] + r[2] and r[1] <= cy < r[1] + r[3]:
+                        lst = self.order[desk]
+                        i, j = lst.index(wid), lst.index(other)
+                        lst[i], lst[j] = lst[j], lst[i]
+                        self.targets.pop(wid, None)
+                        self.targets.pop(other, None)
+                        self.retile(desk)
+                        return
+            n = self.retries.get(wid, 0)
+            if n >= 2:
+                return   # window refuses this size (min-size etc.) - stop fighting it
+            self.retries[wid] = n + 1
+            self.move_resize(wid, tgt)
+
+        # ---------------------------------------------------------------- commands
+        def visible_windows(self):
+            out = []
+            for wid, c in self.clients.items():
+                if not self.is_normal(c) or c["transient"]:
+                    continue
+                if "_NET_WM_STATE_HIDDEN" in c["state"]:
+                    continue
+                if c["desktop"] not in (self.current, 0xFFFFFFFF):
+                    continue
+                r = self.frame_rect(wid)
+                if r:
+                    out.append((wid, r))
+            return out
+
+        def neighbour(self, wid, direction, candidates):
+            src = None
+            for w, r in candidates:
+                if w == wid:
+                    src = r
+            if src is None:
+                return None
+            sx, sy = src[0] + src[2] / 2, src[1] + src[3] / 2
+            best, bests = None, None
+            for w, r in candidates:
+                if w == wid:
+                    continue
+                cx, cy = r[0] + r[2] / 2, r[1] + r[3] / 2
+                dx, dy = cx - sx, cy - sy
+                if direction == "left":
+                    main, side = -dx, dy
+                elif direction == "right":
+                    main, side = dx, dy
+                elif direction == "up":
+                    main, side = -dy, dx
+                else:
+                    main, side = dy, dx
+                if main <= 1:
+                    continue
+                score = main + 2 * abs(side)
+                if bests is None or score < bests:
+                    best, bests = w, score
+            return best
+
+        def activate(self, wid):
+            if not self.last_time:
+                self.last_time = self.server_time()
+            self.send_root_msg(self.win(wid), "_NET_ACTIVE_WINDOW", [2, self.last_time, self.active, 0, 0])
+            self.d.flush()
+
+        def cmd(self, line):
+            parts = line.split()
+            if not parts:
+                return "err empty"
+            op, args = parts[0].lower(), parts[1:]
+            desk = self.current
+            if op == "state":
+                return json.dumps(self.state())
+            if op == "quit":
+                raise SystemExit(0)
+            if op == "reload":
+                self.load_config()
+                for c in self.clients.values():
+                    self.place_in_order(c)
+                self.mark_all_dirty()
+                return "ok"
+            if op == "pause":
+                self.paused = not self.paused if not args else args[0] in ("on", "1", "true")
+                self.save_persist()
+                if not self.paused:
+                    self.targets.clear()
+                    self.mark_all_dirty()
+                return "ok"
+            if op == "retile":
+                self.targets.clear()
+                self.mark_all_dirty()
+                return "ok"
+            if op == "layout":
+                order = ["tall", "grid", "monocle"]
+                cur = self.layout_of(desk)
+                new = args[0] if args else "next"
+                if new == "next":
+                    new = order[(order.index(cur) + 1) % len(order)]
+                elif new == "prev":
+                    new = order[(order.index(cur) - 1) % len(order)]
+                if new not in order:
+                    return "err unknown layout"
+                self.persist["layouts"][str(desk)] = new
+                self.save_persist()
+                self.dirty.add(desk)
+                return "ok"
+            if op == "ratio":
+                try:
+                    delta = float(args[0])
+                except (IndexError, ValueError):
+                    return "err ratio needs a number"
+                self.persist["ratios"][str(desk)] = round(min(0.85, max(0.15, self.ratio_of(desk) + delta)), 3)
+                self.save_persist()
+                self.dirty.add(desk)
+                return "ok"
+            if op == "workspace":
+                try:
+                    n = int(args[0]) - 1
+                except (IndexError, ValueError):
+                    return "err workspace needs a number"
+                if 0 <= n < self.ndesk:
+                    self.send_root_msg(self.root, "_NET_CURRENT_DESKTOP", [n, self.last_time])
+                    self.d.flush()
+                return "ok"
+            if op == "movetoworkspace":
+                try:
+                    n = int(args[0]) - 1
+                except (IndexError, ValueError):
+                    return "err movetoworkspace needs a number"
+                if self.active and 0 <= n < self.ndesk:
+                    self.send_root_msg(self.win(self.active), "_NET_WM_DESKTOP", [n, 2])
+                    self.d.flush()
+                return "ok"
+            if op == "focus-title":
+                # give X input focus to an override-redirect window of ours (launcher, dashboard...)
+                want = line.split(None, 1)[1].strip() if len(parts) > 1 else ""
+                try:
+                    for child in self.root.query_tree().children:
+                        if self.title_of(child) == want:
+                            child.set_input_focus(X.RevertToParent, X.CurrentTime)
+                            self.d.flush()
+                            return "ok"
+                except error.XError:
+                    pass
+                return "err no window titled " + want
+            if op == "activate-id":
+                try:
+                    wid = int(args[0], 0)
+                except (IndexError, ValueError):
+                    return "err activate-id needs a window id"
+                if wid in self.clients:
+                    self.activate(wid)
+                return "ok"
+            if op == "activate-title":
+                # focus one of our own shell windows (launcher, dashboard...) by its title
+                want = line.split(None, 1)[1].strip() if len(parts) > 1 else ""
+                self.sync_clients()
+                for w in list(self.clients):
+                    if self.title_of(self.win(w)) == want:
+                        self.activate(w)
+                        return "ok"
+                return "err no window titled " + want
+            wid = self.active
+            if not wid or wid not in self.clients:
+                if op == "focus":
+                    vis = self.visible_windows()
+                    if vis:
+                        self.activate(vis[0][0])
+                return "ok"
+            c = self.clients[wid]
+            if op == "focus":
+                d = args[0] if args else "right"
+                lst = self.tiled(desk)
+                if self.layout_of(desk) == "monocle" and wid in lst and len(lst) > 1:
+                    step = 1 if d in ("right", "down", "next") else -1
+                    self.activate(lst[(lst.index(wid) + step) % len(lst)])
+                    return "ok"
+                n = self.neighbour(wid, d, self.visible_windows())
+                if n:
+                    self.activate(n)
+                return "ok"
+            if op == "swap":
+                d = args[0] if args else "right"
+                lst = self.order.get(desk, [])
+                vis = self.tiled(desk)
+                if wid not in vis or len(vis) < 2:
+                    return "ok"
+                if self.layout_of(desk) == "monocle":
+                    step = 1 if d in ("right", "down") else -1
+                    n = vis[(vis.index(wid) + step) % len(vis)]
+                else:
+                    cand = [(w, self.targets.get(w) or self.frame_rect(w)) for w in vis]
+                    cand = [(w, r) for w, r in cand if r]
+                    n = self.neighbour(wid, d, cand)
+                    if not n:
+                        return "ok"
+                i, j = lst.index(wid), lst.index(n)
+                lst[i], lst[j] = lst[j], lst[i]
+                self.targets.pop(wid, None)
+                self.targets.pop(n, None)
+                self.dirty.add(desk)
+                return "ok"
+            if op == "promote":
+                lst = self.order.get(desk, [])
+                vis = self.tiled(desk)
+                if wid in vis and len(vis) > 1:
+                    other = vis[1] if vis[0] == wid else vis[0]     # master <-> this window
+                    i, j = lst.index(wid), lst.index(other)
+                    lst[i], lst[j] = lst[j], lst[i]
+                    for w in lst:
+                        self.targets.pop(w, None)
+                    self.dirty.add(desk)
+                return "ok"
+            if op == "float":
+                if not self.is_normal(c) or c["transient"]:
+                    return "ok"            # dialogs float anyway; never resize them
+                s = c["state"]
+                if wid in self.user_float or (not self.tileable(c) and self.is_normal(c) and not c["transient"]):
+                    # back into the tiling: drop float mark and any maximize
+                    self.user_float.discard(wid)
+                    if self.rule_float(c):
+                        self.user_tile.add(wid)
+                    if "_NET_WM_STATE_MAXIMIZED_VERT" in s or "_NET_WM_STATE_MAXIMIZED_HORZ" in s:
+                        self.set_state(wid, 0, "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ")
+                        c["state"] = s - {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"}
+                    self.place_in_order(c)
+                else:
+                    self.user_float.add(wid)
+                    self.user_tile.discard(wid)
+                    self.place_in_order(c)
+                    self.targets.pop(wid, None)
+                    areas = self.monitor_areas(desk)
+                    a = areas[self.monitor_index(self.frame_rect(wid))] if areas else (0, 0, 1280, 720)
+                    fw, fh = int(a[2] * 0.6), int(a[3] * 0.7)
+                    self.move_resize(wid, (a[0] + (a[2] - fw) // 2, a[1] + (a[3] - fh) // 2, fw, fh))
+                    self.raise_win(wid)
+                self.dirty.add(desk)
+                return "ok"
+            return f"err unknown command: {op}"
+
+        # ---------------------------------------------------------------- state publishing
+        def state(self):
+            occupied, urgent = set(), set()
+            for c in self.clients.values():
+                if not self.is_normal(c) or c["desktop"] == 0xFFFFFFFF:
+                    continue
+                occupied.add(c["desktop"])
+                if c.get("urgent") or "_NET_WM_STATE_DEMANDS_ATTENTION" in c["state"]:
+                    urgent.add(c["desktop"])
+            act = self.clients.get(self.active)
+            if act and not self.is_normal(act):
+                act = None      # our own shell windows (docks) are not "the active window"
+            return {
+                "desktop": self.current,
+                "desktops": self.ndesk,
+                "names": self.desktop_names(),
+                "occupied": sorted(occupied),
+                "urgent": sorted(urgent),
+                "activeId": act["wid"] if act else 0,
+                "activeTitle": act["title"] if act else "",
+                "activeClass": act["class"] if act else "",
+                "activeFloating": bool(act) and self.is_normal(act) and not self.tileable(act),
+                "layout": self.layout_of(self.current),
+                "paused": self.paused,
+                "windows": len(self.tiled(self.current)),
+                "workarea": list(self.workareas[self.current]) if self.current < len(self.workareas) else [],
+            }
+
+        def publish(self, force=False):
+            st = json.dumps(self.state(), ensure_ascii=False)
+            if st == self.last_state and not force:
+                return
+            self.last_state = st
+            data = (st + "\n").encode()
+            for s in list(self.subscribers):
+                try:
+                    s.sendall(data)
+                except OSError:
+                    self.close_conn(s)
+
+        # ---------------------------------------------------------------- sockets
+        def close_conn(self, s):
+            if s in self.subscribers:
+                self.subscribers.remove(s)
+            self.conns.pop(s, None)
+            try:
+                s.close()
+            except OSError:
+                pass
+
+        def handle_conn(self, s):
+            try:
+                chunk = s.recv(4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.close_conn(s)
+                return
+            buf = self.conns.get(s, b"") + chunk
+            if len(buf) > 65536:
+                self.close_conn(s)
+                return
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                text = line.decode(errors="replace").strip()
+                if not text:
+                    continue
+                if text == "subscribe":
+                    if s not in self.subscribers:
+                        self.subscribers.append(s)
+                    try:
+                        s.sendall((json.dumps(self.state(), ensure_ascii=False) + "\n").encode())
+                    except OSError:
+                        self.close_conn(s)
+                        return
+                    continue
+                try:
+                    reply = self.cmd(text)
+                except SystemExit:
+                    raise
+                except Exception as e:  # never let one bad command kill the daemon
+                    log("command failed:", text, repr(e))
+                    reply = f"err {e}"
+                self.d.flush()
+                if s not in self.subscribers:
+                    try:
+                        s.sendall((reply + "\n").encode())
+                    except OSError:
+                        pass
+                    self.close_conn(s)
+                    return
+            if s in self.conns or s in self.subscribers:
+                self.conns[s] = buf
+
+        # ---------------------------------------------------------------- X events
+        def handle_event(self, ev):
+            t = getattr(ev, "time", None)
+            if t:
+                self.last_time = t
+            et = ev.type
+            if et == X.PropertyNotify:
+                name = self.A_rev(ev.atom)
+                if ev.window.id == self.root.id:
+                    if name == "_NET_CLIENT_LIST":
+                        self.sync_clients()
+                    elif name in ("_NET_CURRENT_DESKTOP", "_NET_NUMBER_OF_DESKTOPS", "_NET_ACTIVE_WINDOW",
+                                  "_NET_DESKTOP_NAMES"):
+                        old_cur = self.current
+                        self.read_root()
+                        if name == "_NET_CURRENT_DESKTOP" and old_cur != self.current:
+                            self.dirty.add(self.current)
+                    elif name == "_NET_WORKAREA":
+                        self.read_root()
+                        self.targets.clear()
+                        self.mark_all_dirty()
+                    return
+                wid = ev.window.id
+                c = self.clients.get(wid)
+                if not c:
+                    return
+                if name in ("_NET_WM_STATE", "_NET_WM_DESKTOP", "WM_NORMAL_HINTS", "WM_TRANSIENT_FOR",
+                            "_NET_WM_WINDOW_TYPE", "WM_HINTS", "_NET_WM_NAME", "WM_NAME", "WM_CLASS"):
+                    old_desk = c["desktop"]
+                    was_tiled = self.tileable(c)
+                    self.read_client(wid, c)
+                    if was_tiled != self.tileable(c):
+                        self.dirty.add(c["desktop"])       # minimized/maximized/fullscreen toggled
+                    if name in ("_NET_WM_STATE", "_NET_WM_DESKTOP", "WM_NORMAL_HINTS", "WM_TRANSIENT_FOR",
+                                "_NET_WM_WINDOW_TYPE", "_NET_WM_NAME", "WM_NAME", "WM_CLASS"):
+                        before = [list(v) for v in self.order.values()]
+                        self.place_in_order(c)
+                        if old_desk != c["desktop"]:
+                            self.dirty.update({old_desk, c["desktop"]})
+                        if before != [list(v) for v in self.order.values()]:
+                            self.dirty.add(c["desktop"])
+                elif name in ("_NET_FRAME_EXTENTS", "_GTK_FRAME_EXTENTS"):
+                    # decorations changed size: re-apply targets with the new extents
+                    if wid in self.targets:
+                        self.targets.pop(wid, None)
+                        self.dirty.add(c["desktop"])
+            elif et == X.ConfigureNotify:
+                wid = ev.window.id
+                if wid in self.targets and wid in self.clients:
+                    self.check_due[wid] = time.monotonic() + 0.45
+            elif et == X.DestroyNotify:
+                if ev.window.id in self.clients:
+                    self.sync_clients()
+            else:
+                # RandR screen change
+                if et == self.randr_base:
+                    self.read_root()
+                    self.targets.clear()
+                    self.mark_all_dirty()
+
+        def A_rev(self, atom):
+            for k, v in self.A.items():
+                if v == atom:
+                    return k
+            try:
+                n = self.d.get_atom_name(atom)
+                self.A[n] = atom
+                return n
+            except Exception:
+                return ""
+
+        # ---------------------------------------------------------------- main loop
+        def run(self, server):
+            try:
+                self.randr_base = self.d.extension_event.ScreenChangeNotify
+                if isinstance(self.randr_base, tuple):
+                    self.randr_base = self.randr_base[0]
+            except Exception:
+                self.randr_base = -1
+            for n in ("_NET_CLIENT_LIST", "_NET_CURRENT_DESKTOP", "_NET_NUMBER_OF_DESKTOPS", "_NET_ACTIVE_WINDOW",
+                      "_NET_DESKTOP_NAMES", "_NET_WORKAREA", "_NET_WM_STATE", "_NET_WM_DESKTOP",
+                      "_NET_FRAME_EXTENTS", "_NET_WM_NAME") + self.STATE_ATOMS:
+                self.atom(n)
+            xfd = self.d.fileno()
+            log(f"rice-wm running: {len(self.clients)} windows, {self.ndesk} workspaces, paused={self.paused}")
+            while True:
+                while self.deferred:
+                    self.handle_event(self.deferred.pop(0))
+                while self.d.pending_events():
+                    self.handle_event(self.d.next_event())
+                now = time.monotonic()
+                if self.dirty:
+                    desks, self.dirty = self.dirty, set()
+                    for dk in desks:
+                        try:
+                            self.retile(dk)
+                        except Exception as e:
+                            log("retile failed:", repr(e))
+                    self.d.flush()
+                for wid, due in list(self.check_due.items()):
+                    if due <= now:
+                        del self.check_due[wid]
+                        try:
+                            self.verify(wid)
+                        except Exception as e:
+                            log("verify failed:", repr(e))
+                self.d.flush()
+                self.publish()
+                timeout = 1.0
+                if self.check_due:
+                    timeout = max(0.02, min(self.check_due.values()) - time.monotonic())
+                socks = [server] + list(self.conns.keys()) + [s for s in self.subscribers if s not in self.conns]
+                try:
+                    r, _, _ = select.select([xfd] + socks, [], [], timeout)
+                except (OSError, ValueError):
+                    # a socket died between iterations - drop closed ones and continue
+                    for s in list(self.conns) + list(self.subscribers):
+                        if s.fileno() < 0:
+                            self.close_conn(s)
+                    continue
+                for s in r:
+                    if s is server:
+                        try:
+                            conn, _ = server.accept()
+                            conn.setblocking(True)
+                            conn.settimeout(2)
+                            self.conns[conn] = b""
+                        except OSError:
+                            pass
+                    elif s != xfd:
+                        self.handle_conn(s)
+                if xfd in r:
+                    # pending_events() reads from the socket; X connection loss raises here
+                    self.d.pending_events()
+
+    # single instance + socket
+    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.connect(SOCK_PATH)
+        probe.close()
+        log("rice-wm already running")
+        return 0
+    except OSError:
+        probe.close()
+        try:
+            os.unlink(SOCK_PATH)
+        except FileNotFoundError:
+            pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(SOCK_PATH)
+    os.chmod(SOCK_PATH, 0o600)
+    server.listen(16)
+    try:
+        WM().run(server)
+    finally:
+        try:
+            os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "daemon":
+        sys.exit(daemon_main())
+    sys.exit(client_main(sys.argv[1:]))

@@ -1,0 +1,78 @@
+#!/bin/bash
+# Started by ~/.config/autostart/cinnamon-rice.desktop. Keeps rice-wm (tiling) and
+# Quickshell (bar, widgets, launcher) running for this Cinnamon session and logs to
+# ~/.local/state/rice/logs/{wm,shell}.log  (read them with: rice log wm|shell)
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/rice"
+LOGS="$STATE/logs"
+RUN="${XDG_RUNTIME_DIR:-/tmp/rice-$UID}"
+QS="$ROOT/runtime/env/bin/quickshell"
+mkdir -p "$LOGS" "$RUN"
+PIDF="$RUN/rice-session.pid"
+
+# run in our own process group so `rice stop` can end everything we started, and nothing else
+if [ "$(ps -o pgid= -p $$ | tr -d ' ')" != "$$" ]; then
+    exec setsid "$0" "$@"
+fi
+# one session per login
+if [ -f "$PIDF" ]; then
+    old=$(cat "$PIDF" 2>/dev/null)
+    if [ -n "$old" ] && [ "$old" != "$$" ] && grep -q "rice-session" "/proc/$old/cmdline" 2>/dev/null; then
+        exit 0
+    fi
+fi
+echo $$ >"$PIDF"
+trap 'rm -f "$PIDF"' EXIT
+rm -f "$RUN/rice-stopped"
+
+export RICE_ROOT="$ROOT"
+# Flatpak apps (e.g. Trilium) in the launcher even when started outside the normal session env
+for d in "$HOME/.local/share/flatpak/exports/share" /var/lib/flatpak/exports/share; do
+    case ":${XDG_DATA_DIRS:=/usr/local/share:/usr/share}:" in *":$d:"*|*":$d/:"*) ;; *) XDG_DATA_DIRS="$XDG_DATA_DIRS:$d" ;; esac
+done
+export XDG_DATA_DIRS
+
+rotate() { [ -f "$1" ] && [ "$(stat -c %s "$1")" -gt 4194304 ] && mv -f "$1" "$1.1"; }
+
+supervise() {   # name, command...
+    local name=$1; shift
+    local fails=0 start code
+    while :; do
+        rotate "$LOGS/$name.log"
+        echo "=== $(date '+%F %T') starting $name" >>"$LOGS/$name.log"
+        start=$(date +%s)
+        "$@" >>"$LOGS/$name.log" 2>&1
+        code=$?
+        [ -e "$RUN/rice-stopped" ] && break
+        echo "=== $(date '+%F %T') $name exited with code $code" >>"$LOGS/$name.log"
+        if [ $(( $(date +%s) - start )) -lt 15 ]; then fails=$((fails + 1)); else fails=0; fi
+        if [ "$fails" -ge 5 ]; then
+            echo "=== giving up on $name after 5 quick crashes" >>"$LOGS/$name.log"
+            command -v notify-send >/dev/null && notify-send -i dialog-warning "cinnamon-rice" "$name keeps crashing. Details: rice log $name"
+            break
+        fi
+        sleep 2
+    done
+}
+
+# Quickshell's memory watchdog (no jemalloc in this build): restart it if it ever grows past 1.5 GB
+watchdog() {
+    while sleep 600; do
+        [ -e "$RUN/rice-stopped" ] && break
+        pid=$(pgrep -u "$UID" -f "runtime/env/bin/quickshell -c rice" | head -1)
+        [ -n "$pid" ] || continue
+        rss=$(awk '/VmRSS/ {print $2}' "/proc/$pid/status" 2>/dev/null)
+        if [ -n "$rss" ] && [ "$rss" -gt 1572864 ]; then
+            echo "=== $(date '+%F %T') quickshell RSS ${rss} kB, restarting" >>"$LOGS/shell.log"
+            kill "$pid"
+        fi
+    done
+}
+
+supervise wm /usr/bin/python3 "$ROOT/bin/rice-wm" daemon &
+# system font config (your fontconfig tweaks) and X11 compose tables for the conda-built Qt
+# and the system VA-API drivers (AMD radeonsi) for hardware video decoding in the built-in player
+supervise shell env FONTCONFIG_FILE=/etc/fonts/fonts.conf XLOCALEDIR=/usr/share/X11/locale \
+    LIBVA_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri "$QS" -c rice --no-color &
+watchdog &
+wait

@@ -1,0 +1,379 @@
+#!/bin/bash
+# rice - control cinnamon-rice (Quickshell desktop on Cinnamon)
+set -u
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/rice"
+CONF="$HOME/.config/rice"
+LOGS="$STATE/logs"
+RUN="${XDG_RUNTIME_DIR:-/tmp/rice-$UID}"
+QS="$ROOT/runtime/env/bin/quickshell"
+AUTOSTART="$HOME/.config/autostart/cinnamon-rice.desktop"
+mkdir -p "$STATE" "$LOGS" "$CONF"
+
+usage() {
+    cat <<EOF
+rice <command>
+  enable            switch the desktop to the rice now (settings, keys, autostart, start)
+  disable           back to your previous Cinnamon setup (keeps the rice installed)
+  start|stop|restart|status
+  log [-f] shell|wm|install     show (or follow) a log
+  trilium [URL]     connect the notes widget to Trilium (copy a new ETAPI token in Trilium - picked up automatically)
+  trilium-open [ID] open a note in the Trilium app (or the web version if the app has other notes)
+  keys              re-apply keybindings after editing cinnamon/keybinds.json
+  panel on|off      show the Cinnamon panel / let it auto-hide
+  doctor            check that everything is in place
+  terminal|browser  launch your terminal / default browser (used by keybindings)
+  uninstall         remove the rice completely
+EOF
+}
+
+session_pid() {
+    local p
+    p=$(cat "$RUN/rice-session.pid" 2>/dev/null) || return 1
+    [ -n "$p" ] && grep -q "rice-session" "/proc/$p/cmdline" 2>/dev/null && echo "$p"
+}
+session_running() { session_pid >/dev/null; }
+
+cmd_start() {
+    [ -x "$QS" ] || { echo "Quickshell is not built yet - run install.sh first (rice log install shows progress)."; return 1; }
+    rm -f "$RUN/rice-stopped"
+    if session_running; then echo "already running"; return 0; fi
+    setsid -f "$ROOT/bin/rice-session" >/dev/null 2>&1 </dev/null
+    sleep 1.5
+    session_running && echo "rice started" || { echo "rice did not start - see: rice log shell"; return 1; }
+}
+
+cmd_stop() {
+    local p
+    touch "$RUN/rice-stopped"
+    /usr/bin/python3 "$ROOT/bin/rice-wm" quit >/dev/null 2>&1
+    if p=$(session_pid); then
+        kill -TERM -- "-$p" 2>/dev/null      # the whole process group: supervisors, shell, tiler
+    fi
+    pkill -u "$UID" -f "runtime/env/bin/quickshell -c rice" 2>/dev/null
+    rm -f "$RUN/rice-session.pid"
+    echo "rice stopped"
+}
+
+cmd_restart() {
+    cmd_stop >/dev/null
+    sleep 1
+    cmd_start
+}
+
+cmd_status() {
+    if session_running; then echo "session: running"; else echo "session: stopped"; fi
+    pgrep -u "$UID" -f "runtime/env/bin/quickshell -c rice" >/dev/null && echo "shell:   running" || echo "shell:   not running"
+    if /usr/bin/python3 "$ROOT/bin/rice-wm" state >/dev/null 2>&1; then
+        /usr/bin/python3 "$ROOT/bin/rice-wm" state | /usr/bin/python3 -c 'import json,sys; s=json.load(sys.stdin); mode = "paused" if s["paused"] else s["layout"]; print("tiler:   %s on workspace %d/%d, %d window(s) tiled" % (mode, s["desktop"] + 1, s["desktops"], s["windows"]))'
+    else
+        echo "tiler:   not running"
+    fi
+    if pgrep -u "$UID" -f "runtime/env/bin/quickshell -c rice" >/dev/null; then
+        echo "notes:   $("$ROOT/bin/rice-ipc" notes status 2>/dev/null)"
+        echo "media:   $("$ROOT/bin/rice-ipc" media status 2>/dev/null)"
+    fi
+    [ -f "$STATE/cinnamon-journal.json" ] && echo "cinnamon: rice settings applied (rice disable reverts them)" || echo "cinnamon: your original settings"
+}
+
+cmd_log() {
+    local follow=0
+    [ "${1:-}" = "-f" ] && { follow=1; shift; }
+    local f="$LOGS/${1:-shell}.log"
+    [ -f "$f" ] || { echo "no log yet: $f"; return 1; }
+    if [ $follow = 1 ]; then tail -n 40 -f "$f"; else tail -n 60 "$f"; fi
+}
+
+wait_build() {
+    if pgrep -u "$UID" -f "install.sh --stage-build" >/dev/null; then
+        echo "Quickshell is still building (usually 10-20 min in total; full log: rice log -f install)"
+        local t0=$SECONDS line last=0
+        while pgrep -u "$UID" -f "install.sh --stage-build" >/dev/null; do
+            line=$(tail -n 1 "$LOGS/install.log" 2>/dev/null | tr -cd '[:print:]' | cut -c1-80)
+            if [ -t 1 ]; then
+                printf '\r\033[K  %3dm%02ds  %s' $(( (SECONDS - t0) / 60 )) $(( (SECONDS - t0) % 60 )) "$line"
+            elif [ $(( SECONDS - last )) -ge 60 ]; then
+                last=$SECONDS; echo "  $(( (SECONDS - t0) / 60 ))m  $line"
+            fi
+            sleep 3
+        done
+        [ -t 1 ] && echo
+    fi
+    if [ ! -x "$QS" ] || [ -e "$ROOT/runtime/.building" ]; then
+        echo "Quickshell is not built - see: rice log install   (re-run install.sh to retry)"
+        return 1
+    fi
+}
+
+cmd_enable() {
+    wait_build || return 1
+    /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" apply || return 1
+    mkdir -p "$(dirname "$AUTOSTART")"
+    cat >"$AUTOSTART" <<EOF
+[Desktop Entry]
+Type=Application
+Name=cinnamon-rice
+Comment=Quickshell bar, desktop widgets and tiling
+Exec=$ROOT/bin/rice-session
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2
+NoDisplay=false
+EOF
+    cmd_start || return 1
+    echo "Done. Super+/ shows all keys."
+}
+
+cmd_disable() {
+    cmd_stop
+    rm -f "$AUTOSTART"
+    /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" restore
+}
+
+json_set() {   # file key value  (key may be a.b)
+    /usr/bin/python3 - "$@" <<'PY'
+import json, os, sys
+path, key, value = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path) as f: d = json.load(f)
+except Exception: d = {}
+cur = d
+parts = key.split(".")
+for p in parts[:-1]:
+    cur = cur.setdefault(p, {})
+cur[parts[-1]] = value
+tmp = path + ".tmp"
+with open(tmp, "w") as f: json.dump(d, f, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+detect_trilium() {   # a tailnet machine listed in rice.json "trilium": {"hosts": ["my-server"], "port": 8451}
+    command -v tailscale >/dev/null || return 1
+    tailscale status --json 2>/dev/null | /usr/bin/python3 -c '
+import json, os, sys
+try: cfg = json.load(open(os.path.expanduser("~/.config/rice/rice.json"))).get("trilium") or {}
+except Exception: cfg = {}
+hosts = cfg.get("hosts") or []
+hosts = [hosts] if isinstance(hosts, str) else hosts
+hosts = [h.lower() for h in hosts if isinstance(h, str)]
+if not hosts: sys.exit(1)
+try: port = int(cfg.get("port") or 8451)
+except (TypeError, ValueError): port = 8451
+d = json.load(sys.stdin)
+for p in list((d.get("Peer") or {}).values()) + [d.get("Self") or {}]:
+    dn = (p.get("DNSName") or "").rstrip(".")
+    if dn and (dn.split(".")[0].lower() in hosts or (p.get("HostName") or "").lower() in hosts):
+        print("https://%s:%d" % (dn, port)); break'
+}
+
+# ---- Trilium: your Trilium server and/or a Trilium app on this laptop
+tapp() { /usr/bin/python3 "$ROOT/bin/rice-trilium-app" 2>/dev/null || echo '{}'; }
+jfield() {   # json key -> value ("" when missing, lists joined by spaces, true -> 1)
+    /usr/bin/python3 -c 'import json, sys
+try: d = json.loads(sys.argv[1] or "{}")
+except Exception: d = {}
+v = d.get(sys.argv[2], "")
+print(" ".join(v) if isinstance(v, list) else ("1" if v is True else ("" if v in (False, None) else v)))' "$1" "$2"
+}
+conf_get() {   # dotted key from rice.json
+    /usr/bin/python3 -c 'import json, os, sys
+try: d = json.load(open(os.path.expanduser("~/.config/rice/rice.json")))
+except Exception: d = {}
+for k in sys.argv[1].split("."): d = d.get(k, "") if isinstance(d, dict) else ""
+print(d if isinstance(d, str) else "")' "$1"
+}
+same_server() { /usr/bin/python3 "$ROOT/bin/rice-trilium-app" same "$1" "$2"; }
+is_local_url() { case "$1" in http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) return 0 ;; esac; return 1; }
+start_app() { setsid -f /usr/bin/python3 "$ROOT/bin/rice-trilium-app" launch >/dev/null 2>&1 </dev/null; }
+app_label() { echo "$(jfield "$1" name) ($(jfield "$1" kind)$( v=$(jfield "$1" version); [ -n "$v" ] && echo " $v"))"; }
+etapi_code() {   # url [tokenfile] -> HTTP status of GET /etapi/app-info (000 = not reachable)
+    if [ -n "${2:-}" ]; then
+        curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H @<(printf 'Authorization: %s\n' "$(cat "$2")") "$1/etapi/app-info"
+    else
+        curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$1/etapi/app-info"
+    fi
+}
+
+cmd_trilium() {
+    local url="${1:-}" app sync="" kind="" local_url="" cand code where synced=0 islocal=0 warned=0 i
+    local new="$CONF/trilium.token.new" src attempt rejects=()
+    app=$(tapp)
+    if [ "$app" != "{}" ]; then
+        sync=$(jfield "$app" syncServer); kind=$(jfield "$app" kind)
+        [ "$kind" != webapp ] && local_url="http://127.0.0.1:$(jfield "$app" port)"
+        echo "Trilium app on this laptop: $(app_label "$app")${sync:+, syncs with $sync}"
+    fi
+    if [ -z "$url" ]; then
+        # the URL already set up, the server the app syncs with, a tailnet host from rice.json
+        for cand in "$(conf_get trilium.url)" "$sync" "$(detect_trilium)"; do
+            [ -n "$cand" ] || continue
+            case "$(etapi_code "${cand%/}")" in 401|200) url="${cand%/}"; break ;; esac
+        done
+        if [ -z "$url" ]; then
+            url="${sync:-$(detect_trilium)}"
+            if [ -n "$url" ]; then
+                echo "WARNING: $url is not reachable right now (is Tailscale up?). Saving it anyway."; warned=1
+            elif [ -n "$local_url" ]; then
+                url="$local_url"
+                echo "No Trilium server found - using the Trilium app on this laptop (notes sync while the app is open)."
+            else
+                echo "Could not find Trilium. Give the URL: rice trilium https://HOST:8451"; return 1
+            fi
+        fi
+    fi
+    url="${url%/}"
+    is_local_url "$url" && islocal=1
+    if [ $islocal = 1 ] && [ -n "$local_url" ] && [ "$(etapi_code "$url")" = 000 ]; then
+        printf 'Starting the Trilium app'
+        start_app
+        for i in $(seq 40); do sleep 1; [ "$(etapi_code "$url")" = 000 ] || break; printf .; done
+        echo
+    fi
+    code=$(etapi_code "$url")
+    case "$code" in
+        401) echo "Trilium answers at $url" ;;
+        000) [ $warned = 1 ] || echo "WARNING: $url is not reachable right now. Saving it anyway." ;;
+        *)   echo "WARNING: $url answered HTTP $code - is that the Trilium address?" ;;
+    esac
+    json_set "$CONF/rice.json" trilium.url "$url"
+
+    if [ $islocal = 1 ]; then
+        where="in the Trilium app"
+    elif [ -n "$sync" ] && same_server "$sync" "$url"; then
+        where="in the Trilium app on this laptop (it syncs the token to the server)"; synced=1
+    else
+        where="in Trilium in your browser: $url"
+        if [ -n "${DISPLAY:-}" ]; then
+            where="$where  (opening it now)"
+            setsid -f xdg-open "$url" >/dev/null 2>&1 </dev/null
+        fi
+    fi
+    echo
+    echo "Create a token $where:"
+    echo "  Options (top-left menu) -> ETAPI -> Create new ETAPI token (any name) -> copy it with Ctrl+C."
+    echo "It is picked up from the clipboard by itself (or paste it here + Enter). Nothing is shown."
+    printf 'Waiting for the token... '
+    for attempt in 1 2 3; do
+        src=$(/usr/bin/python3 "$ROOT/bin/rice-token-input" "$new" "${rejects[@]}") || {
+            rm -f "$new"; echo; echo "No token received - nothing changed. Run rice trilium again when you have one."; return 1; }
+        echo "got it ($src)"
+        code=$(etapi_code "$url" "$new")
+        if [ "$code" = 401 ] && [ $synced = 1 ]; then
+            printf 'Waiting for the Trilium app to sync the token to the server (up to 3 min)'
+            for i in $(seq 36); do sleep 5; code=$(etapi_code "$url" "$new"); [ "$code" = 401 ] || break; printf .; done
+            echo
+        fi
+        case "$code" in
+            200) mv -f "$new" "$CONF/trilium.token"; chmod 600 "$CONF/trilium.token"
+                 echo "Token works. The notes widget connects within a few seconds (saved to $CONF/trilium.token, mode 600)."
+                 return 0 ;;
+            401) rejects+=("--reject=$(sha256sum "$new" | cut -d' ' -f1)")
+                 if [ $islocal = 0 ] && [ -n "$local_url" ] && [ "$(etapi_code "$local_url" "$new")" = 200 ]; then
+                     echo "That token is from the Trilium app on this laptop and never reached $url."
+                     echo "Create it in Trilium in your browser instead ($url)."
+                 elif [ $synced = 1 ]; then
+                     echo "The server still rejects it, so the app has not synced it. Create the token in Trilium in your browser instead ($url)."
+                 else
+                     echo "Trilium rejected that token - it was probably copied incompletely. Create a new one and copy it."
+                 fi
+                 rm -f "$new"
+                 [ $attempt -lt 3 ] && printf 'Waiting for the token... ' ;;
+            *)   mv -f "$new" "$CONF/trilium.token"; chmod 600 "$CONF/trilium.token"
+                 echo "Saved, but $url could not check it right now (HTTP $code). The widget retries every minute."
+                 return 0 ;;
+        esac
+    done
+    echo "Nothing changed. Run rice trilium again to retry."
+    return 1
+}
+
+# Open a note "in Trilium": the Trilium app when it shows the same notes, otherwise the web version
+cmd_trilium_open() {
+    local id="${1:-}" url app sync kind
+    url=$(conf_get trilium.url)
+    app=$(tapp)
+    if [ "$app" != "{}" ]; then
+        sync=$(jfield "$app" syncServer); kind=$(jfield "$app" kind)
+        if [ -z "$url" ] || [ "$kind" = webapp ] || is_local_url "$url" || { [ -n "$sync" ] && same_server "$sync" "$url"; }; then
+            start_app
+            return 0
+        fi
+    fi
+    [ -n "$url" ] || { echo "Trilium is not set up - run: rice trilium"; return 1; }
+    setsid -f xdg-open "$url/#root/$id" >/dev/null 2>&1 </dev/null
+}
+
+cmd_terminal() {
+    local t
+    t=$(/usr/bin/python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.config/rice/rice.json"))).get("terminal",""))' 2>/dev/null)
+    for c in "$t" alacritty x-terminal-emulator gnome-terminal xterm; do
+        [ -n "$c" ] && command -v "${c%% *}" >/dev/null && exec $c
+    done
+}
+
+cmd_browser() {
+    local d
+    d=$(xdg-settings get default-web-browser 2>/dev/null)
+    [ -n "$d" ] && exec gtk-launch "${d%.desktop}"
+    exec x-www-browser
+}
+
+cmd_doctor() {
+    local ok=1
+    check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1${3:+  ->  $3}"; ok=0; fi; }
+    echo "cinnamon-rice doctor"
+    check "X11 session" '[ "${XDG_SESSION_TYPE:-x11}" = x11 ]' "log in with the Cinnamon (X11) session, not Wayland"
+    check "Quickshell built" '"$QS" --version' "run install.sh"
+    check "python3-xlib" '/usr/bin/python3 -c "import Xlib"' "sudo apt install python3-xlib"
+    check "python3-gi" '/usr/bin/python3 -c "from gi.repository import Gio"' "sudo apt install python3-gi"
+    check "JetBrainsMono Nerd Font" 'fc-list : family | grep -i "JetBrainsMono Nerd Font" >/dev/null' "re-run install.sh"
+    check "pactl" 'command -v pactl' "sudo apt install pulseaudio-utils"
+    check "zenity (file picker)" 'command -v zenity' "sudo apt install zenity"
+    check "xdotool (focus fallback)" 'command -v xdotool' "sudo apt install xdotool"
+    check "autostart entry" '[ -f "$AUTOSTART" ]' "rice enable"
+    check "session running" 'session_running' "rice start"
+    check "tiler responding" '/usr/bin/python3 "$ROOT/bin/rice-wm" state' "rice log wm"
+    check "Trilium token" '[ -s "$CONF/trilium.token" ]' "rice trilium"
+    local app turl code aver sver
+    app=$(tapp)
+    if [ "$app" != "{}" ]; then
+        aver=$(jfield "$app" version)
+        echo "  info  Trilium app: $(app_label "$app"), $( [ -n "$(jfield "$app" syncServer)" ] && echo "syncs with $(jfield "$app" syncServer)" || echo "no sync server set")"
+    else
+        echo "  info  no Trilium app on this laptop: the open button uses Trilium in the browser"
+    fi
+    turl=$(conf_get trilium.url)
+    if [ -n "$turl" ] && [ -s "$CONF/trilium.token" ]; then
+        code=$(etapi_code "$turl" "$CONF/trilium.token")
+        case "$code" in
+            200) echo "  ok    Trilium accepts the token ($turl)"
+                 sver=$(curl -s --max-time 10 -H @<(printf 'Authorization: %s\n' "$(cat "$CONF/trilium.token")") "$turl/etapi/app-info" | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin).get("appVersion", ""))' 2>/dev/null)
+                 if [ "$app" != "{}" ] && [ "$(jfield "$app" kind)" != webapp ] && ! is_local_url "$turl" && [ -n "${aver:-}" ] && [ -n "$sver" ] && [ "${aver%.*}" != "${sver%.*}" ]; then
+                     echo "  info  Trilium app $aver vs server $sver: if the app stops syncing, update it to $sver"
+                 fi ;;
+            401) echo "  FAIL  Trilium rejects the saved token ($turl)  ->  rice trilium"; ok=0 ;;
+            *)   echo "  info  Trilium not reachable right now ($turl): new notes wait in the offline queue" ;;
+        esac
+    fi
+    command -v yt-dlp >/dev/null && echo "  ok    yt-dlp (YouTube links in the player)" || echo "  info  yt-dlp not installed: YouTube links will not play in the built-in player (pipx install yt-dlp)"
+    [ $ok = 1 ] && echo "All good." || return 1
+}
+
+case "${1:-}" in
+    enable) cmd_enable ;;
+    disable) cmd_disable ;;
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    restart) cmd_restart ;;
+    status) cmd_status ;;
+    log) shift; cmd_log "$@" ;;
+    trilium) shift; cmd_trilium "$@" ;;
+    trilium-open) shift; cmd_trilium_open "$@" ;;
+    keys) /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" keys ;;
+    panel) shift; /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" panel "${1:-off}" ;;
+    doctor) cmd_doctor ;;
+    terminal) cmd_terminal ;;
+    browser) cmd_browser ;;
+    uninstall) exec "$ROOT/uninstall.sh" ;;
+    *) usage ;;
+esac

@@ -1,0 +1,61 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.services
+
+// Targets for keybindings: `rice-ipc <target> <function>` (= qs -c rice ipc call ...).
+// Note: function names must not be show/call/wait/listen/prop (they clash with qs subcommands).
+Scope {
+    IpcHandler {
+        target: "launcher"
+        function toggle(): void { Shell.toggle("launcher"); }
+        function open(): void { Shell.open("launcher"); }
+        function run(): void { Shell.launcherText = ">"; Shell.open("launcher"); }
+        function note(): void { Shell.launcherText = "n "; Shell.open("launcher"); }
+    }
+    IpcHandler {
+        target: "dashboard"
+        function toggle(): void { Shell.dashboardFocus = "notes"; Shell.toggle("dashboard"); }
+        function media(): void { Shell.dashboardFocus = "media"; Shell.open("dashboard"); }
+        function notes(): void { Shell.dashboardFocus = "notes"; Shell.open("dashboard"); }
+        function newnote(): void { Shell.dashboardFocus = "newnote"; Shell.open("dashboard"); }
+    }
+    IpcHandler {
+        target: "power"
+        function toggle(): void { Shell.toggle("power"); }
+    }
+    IpcHandler {
+        target: "keys"
+        function toggle(): void { Shell.toggle("keys"); }
+    }
+    IpcHandler {
+        target: "overlay"
+        function close(): void { Shell.close(); }
+        function current(): string { return Shell.overlay; }
+    }
+    IpcHandler {
+        target: "desktop"
+        function toggle(): void { Shell.desktopVisible = !Shell.desktopVisible; }
+    }
+    IpcHandler {
+        target: "media"
+        function playpause(): void { Media.playPause(); }
+        function next(): void { Media.next(); }
+        function previous(): void { Media.previous(); }
+        function cycle(): void { Media.cycle(); }
+        function openfile(): void { Player.openFiles(); }
+        function openurl(url: string): void { Player.openUrl(url); }
+        function fullscreen(): void { if (Player.hasVideo) Shell.toggle("video"); }
+        function status(): string {
+            if (Media.localActive && Player.hasMedia) return (Player.playing ? "playing" : "paused") + " (built-in): " + Player.trackTitle;
+            const p = Media.active;
+            return p ? (p.isPlaying ? "playing" : "paused") + " (" + p.identity + "): " + p.trackTitle : "nothing";
+        }
+    }
+    IpcHandler {
+        target: "notes"
+        function add(text: string): void { Trilium.quickNote(text); }
+        function sync(): void { Trilium.connect(); }
+        function status(): string { return Trilium.status + ", " + Trilium.pending + " pending"; }
+    }
+}
