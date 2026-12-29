@@ -10,13 +10,16 @@ Row {
     id: tray
     required property var barWindow
     spacing: 6
-    visible: SystemTray.items.values.length + XappTray.items.length > 0
+    function sniHidden(i): bool { return Config.trayHidden([i.id, i.title, i.icon]); }
+    function xappHidden(i): bool { return Config.trayHidden([i.id, i.name, i.icon]); }
+    visible: SystemTray.items.values.some(i => !sniHidden(i)) || XappTray.items.some(i => !xappHidden(i))
 
     Repeater {
         model: SystemTray.items
         delegate: Item {
             id: it
             required property SystemTrayItem modelData
+            visible: !tray.sniHidden(modelData)
             width: 18
             height: 18
             anchors.verticalCenter: parent ? parent.verticalCenter : undefined
@@ -52,6 +55,7 @@ Row {
         delegate: Row {
             id: x
             required property var modelData
+            visible: !tray.xappHidden(modelData)
             spacing: 3
             anchors.verticalCenter: parent ? parent.verticalCenter : undefined
             Item {
@@ -62,6 +66,7 @@ Row {
                 Glyph { anchors.centerIn: parent; visible: parent.src === ""; text: Icons.app; size: 15; color: Theme.fg3 }
             }
             Txt { visible: text !== ""; anchors.verticalCenter: parent.verticalCenter; text: x.modelData.label; font.pixelSize: Theme.fontSmall }
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
             TapHandler {
                 acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
                 onTapped: (p, button) => {

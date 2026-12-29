@@ -332,6 +332,10 @@ def main(argv):
             m["bar"] = arg
         elif cmd == "refresh":
             recolor = cinnamon = True
+        elif cmd in ("tray-hide", "tray-show") and arg:
+            h = d["trayHide"] if isinstance(d.get("trayHide"), list) else ["mintreport"]
+            low = arg.lower()
+            d["trayHide"] = [x for x in h if str(x).lower() != low and not (cmd == "tray-show" and str(x).lower() in low)] + ([arg] if cmd == "tray-hide" else [])
         elif cmd == "pins":
             d["dockApps"] = argv[2:]
         elif cmd == "dock" and arg in ("auto", "always", "off"):

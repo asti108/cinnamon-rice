@@ -94,6 +94,7 @@ Item {
                 BatteryWidget {}
             }
             Sep { visible: root.open }
+            IconButton { visible: root.open; icon: Icons.cog; size: 26; iconSize: 15; fg: Theme.accent; onClicked: Quickshell.execDetached([Config.bin("rice-launch"), "System Settings", "cinnamon-settings"]) }
             IconButton { visible: root.open; icon: Icons.tune; size: 26; iconSize: 15; fg: Theme.accent; onClicked: Shell.toggle("settings") }
             IconButton { visible: root.open; icon: Icons.power; size: 26; iconSize: 15; fg: Theme.accent; onClicked: Shell.toggle("power") }
         }

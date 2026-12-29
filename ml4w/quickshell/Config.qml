@@ -32,6 +32,12 @@ Singleton {
     readonly property string dock: ["always", "off"].indexOf(look.dock) >= 0 ? look.dock : "auto"
     readonly property string barMode: ["pill", "fullwidth"].indexOf(look.bar) >= 0 ? look.bar : "expanded"
     readonly property var dockApps: Array.isArray(data.dockApps) ? data.dockApps : []
+    // tray icons left out of the bar: part of the app's name or icon name (rice-ml4w tray)
+    readonly property var trayHide: Array.isArray(data.trayHide) ? data.trayHide : ["mintreport"]
+    function trayHidden(names): bool {
+        const all = names.map(n => String(n || "").toLowerCase());
+        return trayHide.some(h => h && all.some(n => n.indexOf(String(h).toLowerCase()) >= 0));
+    }
     readonly property string wallpaper: str(look.wallpaper, "")
     readonly property bool use24h: data.clock24h !== false
 
