@@ -1,0 +1,163 @@
+#!/usr/bin/python3
+"""Receive a Trilium ETAPI token without ever showing it.
+
+  rice-token-input OUTFILE [--reject=SHA256 ...] [--timeout=SECONDS]
+
+Two ways in, whichever comes first:
+  * copy the token in Trilium (Ctrl+C) - it is picked up from the clipboard automatically, and the
+    clipboard is emptied afterwards so the token does not linger there;
+  * paste it here and press Enter (input is hidden).
+Pasted text that is not a token (e.g. the clipboard still held a command) is refused, and any extra
+pasted lines are swallowed, so they can never run as shell commands afterwards.
+Writes the token (no newline) to OUTFILE with mode 600 and prints only where it came from.
+Exit codes: 0 ok, 1 timeout/no input, 130 interrupted.
+"""
+import hashlib
+import os
+import re
+import select
+import sys
+import termios
+import time
+
+# Trilium tokens look like  <12-char token id>_<base64 secret>
+CLIP_TOKEN = re.compile(r"^[A-Za-z0-9]{6,40}_[A-Za-z0-9+/=_-]{16,200}$")
+TYPED_TOKEN = re.compile(r"^[A-Za-z0-9+/=_.-]{16,300}$")
+PASTE_MARKS = re.compile(r"\x1b\[20[01]~")
+
+
+def clean(s):
+    return re.sub(r"[\s\x00-\x1f\x7f]", "", PASTE_MARKS.sub("", s or ""))
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def clipboard():
+    """(read, clear) for the X11 clipboard, or None."""
+    if not os.environ.get("DISPLAY"):
+        return None
+    try:
+        import warnings
+        warnings.filterwarnings("ignore")
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, Gtk
+        ok = Gtk.init_check(sys.argv[:1])
+        if isinstance(ok, tuple):
+            ok = ok[0]
+        if not ok:
+            return None
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+
+        def read():
+            return cb.wait_for_text() or ""
+
+        def clear():
+            cb.set_text("", -1)
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+
+        return read, clear
+    except Exception:
+        return None
+
+
+def write_token(path, tok):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    out = argv[1]
+    rejected = {a.split("=", 1)[1] for a in argv[2:] if a.startswith("--reject=")}
+    timeout = 600
+    for a in argv[2:]:
+        if a.startswith("--timeout="):
+            timeout = int(a.split("=", 1)[1])
+
+    clip = clipboard()
+    fd = sys.stdin.fileno()
+    stdin_open = True
+    tty = os.isatty(fd)
+    saved = None
+    if tty:
+        saved = termios.tcgetattr(fd)
+        quiet = termios.tcgetattr(fd)
+        quiet[3] &= ~termios.ECHO                 # hidden input, still line-buffered
+        termios.tcsetattr(fd, termios.TCSANOW, quiet)
+
+    def drain():
+        while select.select([fd], [], [], 0.4)[0]:
+            if not os.read(fd, 65536):
+                return False
+        return True
+
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready = select.select([fd], [], [], 0.5)[0] if stdin_open else []
+            if not stdin_open:
+                time.sleep(0.5)
+            if ready:
+                data = os.read(fd, 65536)
+                if not data:
+                    stdin_open = False
+                    if not clip:
+                        return 1
+                    continue
+                stdin_open = drain()
+                tok = clean(data.decode("utf-8", "replace"))
+                if not tok:
+                    continue
+                if not TYPED_TOKEN.match(tok):
+                    print(f"\n  That was {len(tok)} characters, not a token - the clipboard still held something else.\n"
+                          "  Copy the token in Trilium again (it is picked up automatically) or paste it here: ",
+                          end="", file=sys.stderr, flush=True)
+                    continue
+                if sha(tok) in rejected:
+                    print("\n  That is the token Trilium just rejected - create a new one: ",
+                          end="", file=sys.stderr, flush=True)
+                    continue
+                write_token(out, tok)
+                if clip:
+                    try:
+                        if clean(clip[0]()) == tok:
+                            clip[1]()
+                    except Exception:
+                        pass
+                print("pasted")
+                return 0
+            if clip:
+                try:
+                    tok = clean(clip[0]())
+                except Exception:
+                    tok = ""
+                if tok and CLIP_TOKEN.match(tok) and sha(tok) not in rejected:
+                    write_token(out, tok)
+                    try:
+                        clip[1]()
+                    except Exception:
+                        pass
+                    print("clipboard")
+                    return 0
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if saved is not None:
+            termios.tcflush(fd, termios.TCIFLUSH)   # leftovers of a paste never reach the shell
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

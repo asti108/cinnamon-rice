@@ -1,0 +1,85 @@
+#!/bin/bash
+# Read-only: is this computer ready for the ML4W style, and what would change? Changes nothing.
+# Prints no file names, notes, tokens or addresses. Works from the unpacked folder too.
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+G="${RICE_GRUVBOX:-/home/Userscripts/cinnamon-rice}"
+GS="$HOME/.local/state/rice"; MS="$HOME/.local/state/rice-ml4w"
+bad=0
+ok()   { echo "  ok    $*"; }
+info() { echo "  info  $*"; }
+warn() { echo "  note  $*"; }
+fail() { echo "  FAIL  $*"; bad=$((bad + 1)); }
+has()  { command -v "$1" >/dev/null 2>&1; }
+gset() { gsettings get "$@" 2>/dev/null; }
+
+echo "== system"
+PRETTY_NAME=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tr -d "\"'")
+info "$PRETTY_NAME, $(cinnamon --version 2>/dev/null), kernel $(uname -r)"
+[ "${XDG_SESSION_TYPE:-x11}" = x11 ] && ok "X11 session" || fail "session is $XDG_SESSION_TYPE - choose Cinnamon (X11) at login"
+info "screens: $(xrandr --query 2>/dev/null | awk '/ connected/ {printf "%s ", ($3 == "primary" ? $4 : $3)}')scaling: $(gset org.cinnamon.desktop.interface scaling-factor) / text $(gset org.cinnamon.desktop.interface text-scaling-factor)"
+info "memory: $(free -m | awk 'NR==2 {print $7 " MB free of " $2}'), swap used $(free -m | awk 'NR==3 {print $3}') MB"
+mb=$(df --output=avail -BM /home | tail -1 | tr -dc 0-9)
+[ "$mb" -gt 100 ] && ok "disk: $mb MB free, about 30 MB needed" || fail "disk: only $mb MB free, about 30 MB needed"
+
+echo "== Gruvbox rice"
+if [ -x "$G/bin/rice" ]; then
+    ok "installed"
+    [ -e "$G/bin/rice-style" ] && warn "yesterday's combined version is installed - the installer puts the original Gruvbox version back"
+    if [ -f "$GS/cinnamon-journal.json" ]; then ok "active, its record of your original settings exists"; else info "installed but not active"; fi
+    p=$(cat "${XDG_RUNTIME_DIR:-/run/user/$UID}/rice-session.pid" 2>/dev/null)
+    [ -n "$p" ] && [ -d "/proc/$p" ] && ok "running" || info "not running"
+    if "$G/runtime/env/bin/quickshell" --version >/dev/null 2>&1; then ok "Quickshell build works (will be shared)"; else fail "its Quickshell build does not start - run its install.sh first"; fi
+    [ -d "$ROOT/../build" ] && ! cmp -s <(cat "$ROOT/../build/"{versions.env,runtime.lock,build.lock} 2>/dev/null | sha256sum | cut -c1-12) <(sed -n 's/^LOCK_SHA256=//p' "$G/runtime/BUILD-INFO" 2>/dev/null) && warn "Quickshell build is a different version than the one tested"
+    if [ -d "$ROOT/../bin" ] && [ ! -e "$G/bin/rice-style" ]; then
+        n=0; for d in bin cinnamon quickshell; do n=$((n + $(diff -rq "$ROOT/../$d" "$G/$d" 2>/dev/null | grep -v __pycache__ | grep -vc 'shell.qml differ'))); done
+        [ $n = 0 ] && ok "unmodified, same as on GitHub" || warn "$n file(s) differ from GitHub (your own edits) - they are not touched"
+    fi
+else
+    fail "not found in $G - the Quickshell build is shared from there"
+fi
+
+echo "== needed programs"
+for c in dconf gsettings pactl xdotool xprop zenity; do has $c || miss="$miss $c"; done
+/usr/bin/python3 -c "import Xlib; from gi.repository import Gio, GdkPixbuf" 2>/dev/null || miss="$miss python3-xlib/python3-gi"
+[ -z "$miss" ] && ok "all present" || fail "missing:$miss"
+for c in gnome-calculator gnome-screenshot cinnamon-screensaver-command; do has $c || warn "$c is missing: its shortcut will do nothing"; done
+systemctl --user show-environment >/dev/null 2>&1 && ok "user timers work (needed for the trial)" || fail "no systemd user session - use enable instead of try"
+n=$(ls -d /usr/share/themes/Mint-Y-Dark-* 2>/dev/null | wc -l); [ "$n" -gt 3 ] && ok "$n Mint-Y window colours" || warn "few Mint-Y themes ($n): window colours follow the wallpaper only roughly"
+gset org.cinnamon.settings-daemon.plugins.color night-light-enabled >/dev/null && ok "night light switch available" || info "no night light on this Cinnamon version (switch is hidden)"
+gdbus call --session --timeout 3 --dest org.cinnamon.SettingsDaemon.Power --object-path /org/cinnamon/SettingsDaemon/Power --method org.cinnamon.SettingsDaemon.Power.Screen.GetPercentage >/dev/null 2>&1 && ok "screen brightness can be set" || info "no brightness control found (slider is hidden)"
+
+kf=/usr/share/cinnamon/js/ui/keybindings.js
+if grep -q 'indexOf("custom") > -1' "$kf" 2>/dev/null && grep -q 'entry.bindings.toString()' "$kf"; then ok "shortcuts can be swapped without logging out"
+else warn "this Cinnamon handles shortcuts differently than the tested one: if keys do nothing after switching, log out and in once"; fi
+
+echo "== possible clashes"
+for c in plank cairo-dock latte-dock picom compton polybar tint2 conky; do pgrep -u "$UID" -x $c >/dev/null && warn "$c is running and overlaps with bar or dock"; done
+for c in ulauncher albert synapse; do pgrep -u "$UID" -f "$c" >/dev/null && warn "$c is running: it may hold the same shortcuts"; done
+[ "$(gset org.cinnamon.desktop.background.slideshow slideshow-enabled)" = true ] && warn "the wallpaper slideshow is on: it changes the picture, but the colours only follow wallpapers set from the rice"
+systemctl is-active -q power-profiles-daemon 2>/dev/null && info "power-profiles-daemon is active (left alone)" || ok "power management is left alone (ML4W's power profile button is not ported)"
+/usr/bin/python3 - "$ROOT/cinnamon/keybinds.json" <<'PY'
+import json, re, sys
+from gi.repository import Gio
+M = {"primary": "control", "ctrl": "control", "mod1": "alt", "mod4": "super"}
+def norm(a):
+    return "+".join(sorted({M.get(m.lower(), m.lower()) for m in re.findall(r"<([^>]+)>", a)}) + [re.sub(r"<[^>]+>", "", a).lower()])
+ours = {norm(k): b["desc"] for b in json.load(open(sys.argv[1]))["bindings"] if not b.get("info") for k in b["keys"]}
+n = 0
+try:
+    base = "org.cinnamon.desktop.keybindings"
+    for c in Gio.Settings.new(base).get_strv("custom-list"):
+        if c.startswith(("rice", "custom-ml4w-", "__")): continue
+        s = Gio.Settings.new_with_path(base + ".custom-keybinding", f"/org/cinnamon/desktop/keybindings/custom-keybindings/{c}/")
+        for a in s.get_strv("binding"):
+            if norm(a) in ours:
+                n += 1; print(f"  note  your own shortcut '{s.get_string('name')}' ({a}) is taken over by '{ours[norm(a)]}' until you go back")
+except Exception as e:
+    print("  note  could not read your shortcuts:", e)
+if not n: print("  ok    none of your own shortcuts is taken over")
+PY
+
+echo "== now"
+/usr/bin/python3 "$ROOT/bin/rice-memory" | sed 's/^/  info  /'
+[ -d "$MS/before" ] && info "the ML4W style is active now"
+echo
+[ $bad = 0 ] && echo "RESULT: ready" || { echo "RESULT: $bad problem(s) to fix first"; exit 1; }

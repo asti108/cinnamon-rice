@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "gaps_outer": 10,
+  "gaps_inner": 8,
+  "master_ratio": 0.55,
+  "default_layout": "tall",
+  "new_is_master": false,
+  "unmaximize_new_windows": true,
+  "float_classes": [
+    "zenity", "yad", "pavucontrol", "gnome-calculator", "blueman-manager", "nm-connection-editor",
+    "gcr-prompter", "polkit-gnome-authentication-agent-1", "gnome-screenshot", "xdg-desktop-portal-gtk",
+    "file-roller", "galculator", "cinnamon-settings-daemon", "quickshell", "org.quickshell", "pinentry",
+    "gnome-font-viewer", "org.gnome.characters"
+  ],
+  "float_titles": ["picture-in-picture", "obraz w obrazie"]
+}

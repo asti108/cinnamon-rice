@@ -1,0 +1,297 @@
+#!/usr/bin/python3
+"""Find the Trilium desktop app on this machine - used by `rice`.
+
+  rice-trilium-app            JSON: {kind, id, name, version, desktop, command, dataDir, port, running, syncServer}
+                              or {} when there is no Trilium app. kind: flatpak | appimage | snap | native | webapp
+  rice-trilium-app launch     start (or focus) that app
+  rice-trilium-app same A B   exit 0 when the URLs A and B point at the same Trilium server
+
+Any packaging is found through its menu entry (.desktop file): Flatpak, AppImage (e.g. Gear Lever),
+snap, .deb/.rpm, or a browser web-app shortcut. The app's own files are only read (config.ini for its
+port, the syncServerHost option in document.db), so the rice knows which server the app syncs with.
+"""
+import configparser
+import glob
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import urllib.parse
+
+HOME = os.path.expanduser("~")
+DEFAULT_PORT = 37840
+XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return ""
+
+
+# ------------------------------------------------------------------ menu entries
+def application_dirs():
+    dirs = [XDG_DATA_HOME] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    dirs += [os.path.join(HOME, ".local/share/flatpak/exports/share"), "/var/lib/flatpak/exports/share",
+             "/var/lib/snapd/desktop"]
+    out = []
+    for d in dirs:
+        a = os.path.join(d, "applications") if d else ""
+        if a and a not in out and os.path.isdir(a):
+            out.append(a)
+    return out
+
+
+def read_entry(path):
+    cfg = configparser.ConfigParser(interpolation=None, strict=False)
+    cfg.optionxform = str
+    try:
+        cfg.read(path, encoding="utf-8")
+        return dict(cfg["Desktop Entry"])
+    except Exception:
+        return None
+
+
+def trilium_entries():
+    """Menu entries that are Trilium, honouring XDG precedence (a user entry hides a system one)."""
+    seen, found = set(), []
+    for a in application_dirs():
+        for root, _dirs, files in os.walk(a):
+            for f in sorted(files):
+                if not f.endswith(".desktop"):
+                    continue
+                path = os.path.join(root, f)
+                did = os.path.relpath(path, a).replace("/", "-")
+                if did in seen:
+                    continue
+                seen.add(did)
+                e = read_entry(path)
+                if not e or e.get("Type", "Application") != "Application":
+                    continue
+                if e.get("Hidden", "").lower() == "true":
+                    continue
+                hay = " ".join([did, e.get("Name", ""), e.get("Exec", ""), e.get("Icon", ""),
+                                e.get("StartupWMClass", "")]).lower()
+                if "trilium" not in hay:
+                    continue
+                found.append((did, path, e))
+    return found
+
+
+def classify(did, e):
+    ex = e.get("Exec", "")
+    low = ex.lower()
+    if e.get("X-Flatpak") or "flatpak run" in low or "flatpak' run" in low:
+        app_id = e.get("X-Flatpak", "").strip()
+        if not app_id:                      # flatpak run [--options...] APP_ID [args]
+            argv = exec_argv(e)
+            for i, arg in enumerate(argv):
+                if os.path.basename(arg) == "flatpak" and i + 1 < len(argv) and argv[i + 1] == "run":
+                    rest = [x for x in argv[i + 2:] if not x.startswith("-") and not x.startswith("@@")]
+                    app_id = rest[0] if rest else ""
+                    break
+        return "flatpak", app_id
+    if "--app-id=" in low or "--app=" in low:
+        return "webapp", ""
+    if ".appimage" in low:
+        return "appimage", ""
+    if "/snap/" in low or low.startswith("snap ") or "env bamf_desktop_file_hint=/var/lib/snapd" in low:
+        return "snap", ""
+    return "native", ""
+
+
+def exec_argv(e):
+    """Exec line without field codes (%u %F ...), for launching without Gio."""
+    try:
+        argv = shlex.split(e.get("Exec", ""))
+    except ValueError:
+        return []
+    return [a for a in argv if not re.fullmatch(r"%[a-zA-Z%]", a)]
+
+
+# ------------------------------------------------------------------ data dirs
+def data_dirs_under(root, depth=4):
+    found = []
+    root = root.rstrip("/")
+    base = root.count("/")
+    for cur, dirs, files in os.walk(root):
+        if cur.count("/") - base >= depth:
+            dirs[:] = []
+        dirs[:] = [d for d in dirs if d not in ("cache", "Cache", "GPUCache", "Code Cache", "node_modules")]
+        if "document.db" in files:
+            found.append(cur)
+    return found
+
+
+def native_data_dirs():
+    cands = [os.environ.get("TRILIUM_DATA_DIR", ""), os.path.join(HOME, "trilium-data"),
+             os.path.join(XDG_DATA_HOME, "trilium-data"), os.path.join(XDG_CONFIG_HOME, "trilium-data"),
+             os.path.join(XDG_CONFIG_HOME, "Trilium Notes"), os.path.join(XDG_CONFIG_HOME, "TriliumNext Notes")]
+    return [d for d in cands if d and os.path.isfile(os.path.join(d, "document.db"))]
+
+
+def newest(dirs):
+    best, best_t = "", -1.0
+    for d in dirs:
+        try:
+            t = max(os.path.getmtime(p) for p in glob.glob(os.path.join(glob.escape(d), "document.db*")))
+        except ValueError:
+            continue
+        if t > best_t:
+            best, best_t = d, t
+    return best, best_t
+
+
+def app_port(data_dir):
+    cfg = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cfg.read(os.path.join(data_dir, "config.ini"), encoding="utf-8")
+        return int(cfg.get("Network", "port", fallback=str(DEFAULT_PORT)).strip() or DEFAULT_PORT)
+    except Exception:
+        return DEFAULT_PORT
+
+
+def sync_server(data_dir):
+    db = os.path.join(data_dir, "document.db")
+    try:
+        con = sqlite3.connect("file:" + urllib.parse.quote(db) + "?mode=ro", uri=True, timeout=2)
+        try:
+            row = con.execute("SELECT value FROM options WHERE name = 'syncServerHost'").fetchone()
+        finally:
+            con.close()
+        return (row[0] or "").strip().rstrip("/") if row else ""
+    except Exception:
+        return ""
+
+
+def listening(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def flatpak_version(app_id):
+    for line in run(["flatpak", "info", app_id]).splitlines():
+        if line.strip().lower().startswith("version:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def version_hint(kind, app_id, e):
+    if kind == "flatpak" and app_id and shutil.which("flatpak"):
+        return flatpak_version(app_id)
+    if e.get("X-AppImage-Version"):          # ("Version" in a .desktop file is the spec version, not the app's)
+        return e["X-AppImage-Version"].strip()
+    m = re.search(r"v?(\d+\.\d+\.\d+)", e.get("Exec", ""))
+    if m:
+        return m.group(1)
+    if kind == "native":
+        exe = shutil.which(exec_argv(e)[0]) if exec_argv(e) else None
+        if exe:
+            out = run(["dpkg-query", "-S", os.path.realpath(exe)])
+            pkg = out.split(":", 1)[0].strip() if ":" in out else ""
+            if pkg:
+                return run(["dpkg-query", "-W", "-f=${Version}", pkg]).strip()
+    return ""
+
+
+# ------------------------------------------------------------------ detection
+def detect():
+    apps = []
+    for did, path, e in trilium_entries():
+        kind, app_id = classify(did, e)
+        if kind == "flatpak" and app_id:
+            dirs = data_dirs_under(os.path.join(HOME, ".var", "app", app_id))
+        elif kind == "webapp":
+            dirs = []
+        else:
+            dirs = native_data_dirs()
+        data_dir, t = newest(dirs)
+        apps.append({"kind": kind, "id": app_id or did[:-8], "name": e.get("Name", "Trilium"),
+                     "desktop": path, "command": exec_argv(e), "dataDir": data_dir,
+                     "_rank": (kind != "webapp", e.get("NoDisplay", "").lower() != "true", t), "_e": e})
+    if not apps:
+        return {}
+    a = max(apps, key=lambda x: x["_rank"])
+    e = a.pop("_e")
+    a.pop("_rank")
+    a["version"] = version_hint(a["kind"], a["id"] if a["kind"] == "flatpak" else "", e)
+    a["port"] = app_port(a["dataDir"]) if a["dataDir"] else DEFAULT_PORT
+    a["running"] = listening(a["port"]) if a["kind"] != "webapp" else False
+    a["syncServer"] = sync_server(a["dataDir"]) if a["dataDir"] else ""
+    return a
+
+
+def launch():
+    a = detect()
+    if not a:
+        return 1
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+        info = Gio.DesktopAppInfo.new_from_filename(a["desktop"])
+        if info and info.launch([], None):
+            return 0
+    except Exception:
+        pass
+    if a["command"]:
+        subprocess.Popen(a["command"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
+    return 1
+
+
+# ------------------------------------------------------------------ same server?
+def endpoint(url):
+    u = urllib.parse.urlsplit(url if "://" in url else "https://" + url)
+    host = (u.hostname or "").lower().rstrip(".")
+    try:
+        port = u.port or (80 if u.scheme == "http" else 443)
+    except ValueError:
+        port = 0
+    return host, port
+
+
+def is_ip(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def addresses(host):
+    try:
+        return {i[4][0] for i in socket.getaddrinfo(host, None)}
+    except OSError:
+        return set()
+
+
+def same(a, b):
+    (ha, pa), (hb, pb) = endpoint(a), endpoint(b)
+    if not ha or not hb or pa != pb:
+        return False
+    if ha == hb:
+        return True
+    if not is_ip(ha) and not is_ip(hb) and ha.split(".")[0] == hb.split(".")[0]:
+        return True               # my-server vs my-server.tailnet.ts.net
+    return bool(addresses(ha) & addresses(hb))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "same":
+        sys.exit(0 if same(sys.argv[2], sys.argv[3]) else 1)
+    if len(sys.argv) == 2 and sys.argv[1] == "launch":
+        sys.exit(launch())
+    print(json.dumps(detect()))

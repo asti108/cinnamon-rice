@@ -44,8 +44,14 @@ build_stage() {
     mkdir -p "$WORK"
 
     echo "--- micromamba"
-    curl -fsSL --retry 3 -o "$MM.tmp" "$MICROMAMBA_URL"
-    echo "$MICROMAMBA_SHA256  $MM.tmp" | sha256sum -c -
+    curl -fsSL --retry 3 -o "$MM.tmp" "$MICROMAMBA_URL" || true
+    if ! echo "$MICROMAMBA_SHA256  $MM.tmp" | sha256sum -c - 2>/dev/null; then
+        # the GitHub release file was replaced upstream: conda-forge still has the pinned binary
+        v=$(printf '%s' "$MICROMAMBA_URL" | sed 's|.*/download/\([^/]*\)/.*|\1|')
+        echo "    release file differs from the pinned one, using conda-forge's micromamba-$v"
+        curl -fsSL --retry 3 "https://conda.anaconda.org/conda-forge/linux-64/micromamba-$v.tar.bz2" | tar -xjO -f - bin/micromamba >"$MM.tmp"
+        echo "$MICROMAMBA_SHA256  $MM.tmp" | sha256sum -c -
+    fi
     mv -f "$MM.tmp" "$MM"
     chmod +x "$MM"
 
@@ -193,7 +199,7 @@ if [ "$SRC" != "$DEST" ]; then
     # keep an already built runtime, replace everything else
     # GNU tar replaces existing files (unlink + create) instead of rewriting them in place, so a
     # running build or rice keeps reading its own copy
-    (cd "$SRC" && tar --exclude=./runtime --exclude=./.git -cf - .) | (cd "$DEST" && tar -xf -)
+    (cd "$SRC" && tar --exclude=./runtime --exclude=./.git --exclude=./ml4w -cf - .) | (cd "$DEST" && tar -xf -)
 fi
 chmod +x "$DEST"/install.sh "$DEST"/uninstall.sh "$DEST"/bin/* "$DEST"/cinnamon/rice-cinnamon
 

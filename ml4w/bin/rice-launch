@@ -1,0 +1,21 @@
+#!/bin/bash
+# rice-launch NAME COMMAND... - starts an app from dock or launcher: with your normal environment, in your
+# home folder, and with a notification plus a line in ~/.local/state/rice-ml4w/logs/launch.log if it fails.
+name=$1; shift
+log="${XDG_STATE_HOME:-$HOME/.local/state}/rice-ml4w/logs/launch.log"
+# settings meant for the bar itself
+unset MALLOC_ARENA_MAX MALLOC_TRIM_THRESHOLD_ MALLOC_MMAP_THRESHOLD_ FONTCONFIG_FILE XLOCALEDIR LIBVA_DRIVERS_PATH RICE_ROOT DBUS_SYSTEM_BUS_ADDRESS
+cd "$HOME" || exit 1
+[ "${1##*/}" = nemo ] && exec /usr/bin/python3 "$(dirname "$(readlink -f "$0")")/rice-files" "$@"
+"$@" </dev/null >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 40); do
+    sleep 0.2
+    kill -0 $pid 2>/dev/null && continue
+    wait $pid; code=$?
+    [ $code = 0 ] && exit 0
+    [ "$(stat -c %s "$log" 2>/dev/null || echo 0)" -gt 100000 ] && : >"$log"
+    echo "$(date '+%F %T') ${1##*/} ended with code $code" >>"$log"
+    notify-send -i dialog-warning "$name did not start" "It ended with code $code. Details: run  ${1##*/}  in a terminal" 2>/dev/null
+    exit $code
+done

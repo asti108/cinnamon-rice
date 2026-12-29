@@ -1,0 +1,4 @@
+#!/bin/bash
+# rice-ipc <target> <function> [args]  ->  quickshell -p <ml4w>/quickshell ipc call ...
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec "$ROOT/runtime/env/bin/quickshell" -p "$ROOT/quickshell" ipc call "$@"

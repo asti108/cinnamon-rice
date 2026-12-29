@@ -1,0 +1,53 @@
+#!/usr/bin/python3
+"""Memory of the running rice(s), as PSS: private memory plus a fair share of what is shared.
+rice-memory [--json]"""
+import json
+import os
+import sys
+
+
+
+def pss(pid):
+    with open(f"/proc/{pid}/smaps_rollup") as f:
+        return sum(int(l.split()[1]) for l in f if l.startswith(("Pss:", "SwapPss:")))
+
+
+def tree():
+    procs = {}
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.stat(f"/proc/{p}").st_uid != os.getuid():
+                continue
+            cmd = open(f"/proc/{p}/cmdline").read().replace("\0", " ").strip()
+            ppid = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+            procs[int(p)] = (ppid, cmd)
+        except (OSError, IndexError, ValueError):
+            pass
+    return procs
+
+
+procs, out = tree(), {}
+for name, folder in (("gruvbox", "cinnamon-rice/bin/rice-session"), ("ml4w", "cinnamon-rice-ml4w/bin/rice-session")):
+    ids = {p for p, (_, c) in procs.items() if folder in c}
+    while True:                     # everything these processes started themselves
+        more = {p for p, (pp, _) in procs.items() if pp in ids} - ids
+        if not more:
+            break
+        ids |= more
+    parts = {"shell": 0, "tiler": 0, "helpers": 0}
+    for p in ids:
+        c = procs[p][1]
+        try:
+            parts["shell" if "bin/quickshell" in c and "env " not in c[:4] else "tiler" if "rice-wm daemon" in c else "helpers"] += pss(p)
+        except OSError:
+            pass
+    if ids:
+        out[name] = {k: round(v / 1024, 1) for k, v in parts.items()}
+        out[name]["total"] = round(sum(parts.values()) / 1024, 1)
+if "--json" in sys.argv:
+    print(json.dumps(out))
+elif not out:
+    print("no rice is running")
+else:
+    for n, v in out.items():
+        print(f"{n}: {v['total']} MB  (bar, dock and widgets {v['shell']}, tiler {v['tiler']}, helpers {v['helpers']})")

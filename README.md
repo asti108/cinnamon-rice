@@ -18,6 +18,11 @@ Theme: Gruvbox Dark (same as alacritty/LazyVim). Fonts: JetBrainsMono Nerd Font.
 <sub>Screenshots from a real laptop, made with `rice screenshot`: note text, what is playing and
 window titles are blurred automatically. `docs/make-screenshots.sh` refreshes them.</sub>
 
+## ML4W style (optional, separate)
+
+[`ml4w/`](ml4w/) holds a second desktop in the style of [ML4W OS](https://ml4w.com/os/): own command, settings and
+shortcuts, one command to try it and one to come back. It shares only the Quickshell build of this rice.
+
 ## Install
 
 Needs Linux Mint 22.x (or another Ubuntu 24.04-based Cinnamon), the **Cinnamon X11** session,

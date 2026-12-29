@@ -1,0 +1,495 @@
+#!/bin/bash
+# rice-ml4w - control the ML4W-style rice. Runs next to the Gruvbox rice (`rice`), never at the same time.
+set -u
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# also usable from a text console (Ctrl+Alt+F3) when the desktop itself is unusable
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}" DISPLAY="${DISPLAY:-:0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/rice-ml4w"
+CONF="$HOME/.config/rice-ml4w"
+SHARED="$HOME/.config/rice"                    # Trilium token, shared with the Gruvbox rice
+LOGS="$STATE/logs"
+RUN="$XDG_RUNTIME_DIR"
+QS="$ROOT/runtime/env/bin/quickshell"
+QSPAT="quickshell -p $ROOT/quickshell"
+AUTOSTART="$HOME/.config/autostart/cinnamon-rice-ml4w.desktop"
+JOURNAL="$STATE/cinnamon-journal.json"
+SNAP="$STATE/before"                           # everything `back` needs
+TRIAL=rice-ml4w-trial
+G_ROOT="${RICE_GRUVBOX:-/home/Userscripts/cinnamon-rice}"
+G_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/rice"
+G_AUTOSTART="$HOME/.config/autostart/cinnamon-rice.desktop"
+mkdir -p "$STATE" "$LOGS" "$CONF" "$SHARED"
+
+usage() {
+    cat <<EOF
+rice-ml4w <command>
+  try [MINUTES]     switch to the ML4W style on trial: goes back by itself after 10 minutes unless you keep it
+  keep              keep it (ends the trial)
+  enable            switch without a trial
+  back              return to exactly the desktop you had before (Gruvbox rice or plain Cinnamon)
+  back --hard       same, and also reload the saved copy of all desktop settings
+  check             read-only: is this computer ready, what would change
+  theme ...         dark | light | toggle | wallpaper FILE | random | dock auto|always|off | bar pill|expanded|fullwidth
+                    | opacity 0.5-1 | colors on|off | folder DIR   (theme help shows all)
+  start|stop|restart|status|doctor
+  memory            memory used by the rice
+  filecheck [--fix] Files (nemo) opens slowly or not at all: find out why
+  selftest          press through every part for about 2 minutes and report; settings are put back afterwards
+  log [-f] shell|wm|launch show (or follow) a log
+  keys              re-apply keybindings after editing cinnamon/keybinds.json
+  panel on|off      show the Cinnamon panel / let it auto-hide
+  trilium [URL]     connect the notes widget to Trilium (token shared with the Gruvbox rice)
+  trilium-open [ID] | screenshot [FILE] [--raw] | terminal | browser | files
+  uninstall         go back and remove the ML4W style; the Gruvbox rice stays
+EOF
+}
+
+session_pid() {
+    local p
+    p=$(cat "$RUN/rice-ml4w-session.pid" 2>/dev/null) || return 1
+    [ -n "$p" ] && grep -q "rice-session" "/proc/$p/cmdline" 2>/dev/null && echo "$p"
+}
+session_running() { session_pid >/dev/null; }
+
+cmd_start() {
+    [ -x "$QS" ] || { echo "Quickshell is not built yet - install the Gruvbox rice first, its Quickshell build is shared."; return 1; }
+    rm -f "$RUN/rice-ml4w-stopped"
+    if session_running; then echo "already running"; return 0; fi
+    setsid -f "$ROOT/bin/rice-session" >/dev/null 2>&1 </dev/null
+    sleep 1.5
+    session_running && echo "ml4w started" || { echo "ml4w did not start - see: rice-ml4w log shell"; return 1; }
+}
+
+cmd_stop() {
+    local p
+    touch "$RUN/rice-ml4w-stopped"
+    /usr/bin/python3 "$ROOT/bin/rice-wm" quit >/dev/null 2>&1
+    if p=$(session_pid); then
+        kill -TERM -- "-$p" 2>/dev/null      # the whole process group: supervisors, shell, tiler
+    fi
+    pkill -u "$UID" -f "$QSPAT" 2>/dev/null
+    rm -f "$RUN/rice-ml4w-session.pid"
+    echo "ml4w stopped"
+}
+
+cmd_restart() {
+    cmd_stop >/dev/null
+    sleep 1
+    cmd_start
+}
+
+cmd_status() {
+    if session_running; then echo "session: running"; else echo "session: stopped"; fi
+    pgrep -u "$UID" -f "$QSPAT" >/dev/null && echo "shell:   running" || echo "shell:   not running"
+    if /usr/bin/python3 "$ROOT/bin/rice-wm" state >/dev/null 2>&1; then
+        /usr/bin/python3 "$ROOT/bin/rice-wm" state | /usr/bin/python3 -c 'import json,sys; s=json.load(sys.stdin); mode = "paused" if s["paused"] else s["layout"]; print("tiler:   %s on workspace %d/%d, %d window(s) tiled" % (mode, s["desktop"] + 1, s["desktops"], s["windows"]))'
+    else
+        echo "tiler:   not running"
+    fi
+    if pgrep -u "$UID" -f "$QSPAT" >/dev/null; then
+        echo "notes:   $("$ROOT/bin/rice-ipc" notes status 2>/dev/null)"
+        echo "media:   $("$ROOT/bin/rice-ipc" media status 2>/dev/null)"
+    fi
+    [ -f "$STATE/cinnamon-journal.json" ] && echo "cinnamon: ML4W style applied (rice-ml4w back reverts them)" || echo "cinnamon: not changed by the ML4W style"
+}
+
+cmd_log() {
+    local follow=0
+    [ "${1:-}" = "-f" ] && { follow=1; shift; }
+    local f="$LOGS/${1:-shell}.log"
+    [ -f "$f" ] || { echo "no log yet: $f"; return 1; }
+    if [ $follow = 1 ]; then tail -n 40 -f "$f"; else tail -n 60 "$f"; fi
+}
+
+g_session_running() {
+    local p; p=$(cat "$RUN/rice-session.pid" 2>/dev/null) || return 1
+    [ -n "$p" ] && grep -q "$G_ROOT/bin/rice-session" "/proc/$p/cmdline" 2>/dev/null
+}
+g_installed() { [ -x "$G_ROOT/bin/rice" ]; }
+active() { [ -f "$JOURNAL" ] || [ -d "$SNAP" ]; }
+notify() { command -v notify-send >/dev/null && notify-send -i preferences-desktop-theme "ML4W style" "$1" 2>/dev/null; return 0; }
+
+healthy() {   # up to 25 s for bar and tiler to answer
+    local i
+    for i in $(seq 25); do
+        sleep 1
+        /usr/bin/python3 "$ROOT/bin/rice-wm" state >/dev/null 2>&1 && "$ROOT/bin/rice-ipc" overlay current >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+cmd_enable() {
+    if [ -f "$JOURNAL" ]; then
+        cmd_start; return
+    fi
+    "$QS" --version >/dev/null 2>&1 || { echo "Quickshell does not start from $ROOT/runtime - nothing was changed"; return 1; }
+    [ "${XDG_SESSION_TYPE:-x11}" != wayland ] || { echo "This needs the normal Cinnamon (X11) session - nothing was changed"; return 1; }
+
+    # 1. remember everything about the current desktop
+    rm -rf "$SNAP.tmp"; mkdir -p "$SNAP.tmp"
+    dconf dump / >"$SNAP.tmp/dconf.ini" && [ -s "$SNAP.tmp/dconf.ini" ] || { rm -rf "$SNAP.tmp"; echo "Could not save the current settings - nothing was changed"; return 1; }
+    [ -f "$G_STATE/cinnamon-journal.json" ] && cp -p "$G_STATE/cinnamon-journal.json" "$SNAP.tmp/gruvbox-journal.json"
+    (cd "$HOME/.config/cinnamon/spices" 2>/dev/null && tar -cf - ./*/*.json 2>/dev/null) >"$SNAP.tmp/applets.tar"
+    [ -f "$G_AUTOSTART" ] && cp -p "$G_AUTOSTART" "$SNAP.tmp/gruvbox-autostart.desktop"
+    g_session_running && touch "$SNAP.tmp/gruvbox-was-running"
+    rm -rf "$SNAP"; mv "$SNAP.tmp" "$SNAP"
+
+    # 2. pause the Gruvbox rice (its settings and files stay as they are)
+    if g_installed; then "$G_ROOT/bin/rice" stop >/dev/null 2>&1; fi
+    rm -f "$G_AUTOSTART"
+
+    # 3. put the ML4W style on top
+    if ! /usr/bin/python3 "$ROOT/bin/rice-style" init || ! /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" apply; then
+        echo "Applying failed - going back"; cmd_back; return 1
+    fi
+    mkdir -p "$(dirname "$AUTOSTART")"
+    cat >"$AUTOSTART" <<EOF
+[Desktop Entry]
+Type=Application
+Name=cinnamon-rice (ML4W style)
+Comment=Quickshell bar, dock, desktop widgets and tiling
+Exec=$ROOT/bin/rice-session
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2
+NoDisplay=false
+EOF
+    if ! cmd_start || ! healthy; then
+        echo "The ML4W style did not come up - going back. Details: rice-ml4w log shell"
+        active && cmd_back; return 1
+    fi
+    echo "Done. Super+/ shows all keys. Return any time with: rice-ml4w back"
+}
+
+cmd_try() {
+    local min="${1:-10}"
+    case "$min" in ''|*[!0-9]*) echo "how many minutes? e.g. rice-ml4w try 15"; return 2 ;; esac
+    [ "$min" -ge 1 ] || min=1
+    cmd_enable || return 1
+    systemctl --user stop $TRIAL.timer 2>/dev/null
+    systemctl --user reset-failed $TRIAL.service 2>/dev/null
+    if systemd-run --user --quiet --collect --unit=$TRIAL --on-active="${min}min" --timer-property=AccuracySec=1s \
+        --setenv=DISPLAY="$DISPLAY" --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" --setenv=DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+        "$ROOT/bin/rice-ml4w" back --trial-over; then
+        echo "TRIAL: goes back by itself in $min min. To keep it: rice-ml4w keep"
+        notify "On trial for $min minutes. Keep it with: rice-ml4w keep"
+    else
+        echo "Could not set the trial timer - going back"; cmd_back; return 1
+    fi
+}
+
+cmd_keep() {
+    systemctl --user stop $TRIAL.timer 2>/dev/null
+    active && echo "Kept. rice-ml4w back still returns to your previous desktop." || echo "The ML4W style is not active."
+}
+
+cmd_back() {
+    local hard=0 ok=0
+    [ "${1:-}" = --hard ] && hard=1
+    exec 9>"$STATE/.back.lock"
+    flock -n 9 || { echo "already going back"; return 0; }
+    # not from inside the timer's own service: stopping only the timer is safe
+    systemctl --user stop $TRIAL.timer 2>/dev/null
+    if ! active; then
+        if [ $hard = 1 ] && [ -s "$STATE/last/dconf.ini" ]; then
+            /usr/bin/python3 "$ROOT/bin/rice-snapshot" restore "$STATE/last/dconf.ini"; return
+        fi
+        echo "The ML4W style is not active - nothing to do."; return 0
+    fi
+    [ "${1:-}" = --trial-over ] && notify "Trial over - returning to your previous desktop"
+    cmd_stop >/dev/null
+    rm -f "$AUTOSTART"
+    # the Gruvbox rice may have been started or reverted by hand meanwhile
+    if g_session_running; then "$G_ROOT/bin/rice" stop >/dev/null 2>&1; touch "$SNAP/gruvbox-was-running" 2>/dev/null; fi
+    if [ -f "$JOURNAL" ]; then
+        /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" restore 2>>"$LOGS/back.log" || { echo "The record of changes is damaged - using the saved copy of all settings"; hard=1; }
+    fi
+    # `rice enable` / `rice disable` used while this style was active: the Gruvbox rice then recorded
+    # our values as yours. Its record from before the switch is the right one.
+    if [ -f "$SNAP/gruvbox-journal.json" ] && ! cmp -s "$SNAP/gruvbox-journal.json" "$G_STATE/cinnamon-journal.json"; then
+        cp -p "$SNAP/gruvbox-journal.json" "$G_STATE/cinnamon-journal.json"; hard=1
+    elif [ ! -f "$SNAP/gruvbox-journal.json" ] && [ -f "$G_STATE/cinnamon-journal.json" ]; then
+        rm -f "$G_STATE/cinnamon-journal.json"; hard=1
+    fi
+    if [ $hard = 1 ]; then
+        [ -s "$SNAP/applets.tar" ] && tar -xf "$SNAP/applets.tar" -C "$HOME/.config/cinnamon/spices" && sleep 1
+        /usr/bin/python3 "$ROOT/bin/rice-snapshot" restore "$SNAP/dconf.ini" && rm -f "$JOURNAL" || ok=1
+    fi
+    if [ -f "$SNAP/gruvbox-autostart.desktop" ]; then
+        mkdir -p "$(dirname "$G_AUTOSTART")"; cp -p "$SNAP/gruvbox-autostart.desktop" "$G_AUTOSTART"
+    else
+        rm -f "$G_AUTOSTART"
+    fi
+    if [ -e "$SNAP/gruvbox-was-running" ] || [ -f "$SNAP/gruvbox-autostart.desktop" ]; then
+        # own service: this may run inside the trial timer's service, which ends with this script
+        if ! systemd-run --user --quiet --collect --scope --unit="rice-gruvbox-$$" "$G_ROOT/bin/rice" start 9>&-; then "$G_ROOT/bin/rice" start 9>&-; fi
+        echo "Back on the Gruvbox rice."
+    else
+        echo "Back on your previous Cinnamon desktop."
+    fi
+    rm -rf "$STATE/last"; mv "$SNAP" "$STATE/last" 2>/dev/null     # one old copy, for back --hard after the fact
+    return $ok
+}
+
+cmd_memory() { /usr/bin/python3 "$ROOT/bin/rice-memory" "$@"; }
+
+json_set() {   # file key value  (key may be a.b)
+    /usr/bin/python3 - "$@" <<'PY'
+import json, os, sys
+path, key, value = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path) as f: d = json.load(f)
+except Exception: d = {}
+cur = d
+parts = key.split(".")
+for p in parts[:-1]:
+    cur = cur.setdefault(p, {})
+cur[parts[-1]] = value
+tmp = path + ".tmp"
+with open(tmp, "w") as f: json.dump(d, f, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+detect_trilium() {   # a tailnet machine listed in rice.json "trilium": {"hosts": ["my-server"], "port": 8451}
+    command -v tailscale >/dev/null || return 1
+    tailscale status --json 2>/dev/null | /usr/bin/python3 -c '
+import json, os, sys
+try: cfg = json.load(open(os.path.expanduser("~/.config/rice-ml4w/rice.json"))).get("trilium") or {}
+except Exception: cfg = {}
+hosts = cfg.get("hosts") or []
+hosts = [hosts] if isinstance(hosts, str) else hosts
+hosts = [h.lower() for h in hosts if isinstance(h, str)]
+if not hosts: sys.exit(1)
+try: port = int(cfg.get("port") or 8451)
+except (TypeError, ValueError): port = 8451
+d = json.load(sys.stdin)
+for p in list((d.get("Peer") or {}).values()) + [d.get("Self") or {}]:
+    dn = (p.get("DNSName") or "").rstrip(".")
+    if dn and (dn.split(".")[0].lower() in hosts or (p.get("HostName") or "").lower() in hosts):
+        print("https://%s:%d" % (dn, port)); break'
+}
+
+# ---- Trilium: your Trilium server and/or a Trilium app on this laptop
+tapp() { /usr/bin/python3 "$ROOT/bin/rice-trilium-app" 2>/dev/null || echo '{}'; }
+jfield() {   # json key -> value ("" when missing, lists joined by spaces, true -> 1)
+    /usr/bin/python3 -c 'import json, sys
+try: d = json.loads(sys.argv[1] or "{}")
+except Exception: d = {}
+v = d.get(sys.argv[2], "")
+print(" ".join(v) if isinstance(v, list) else ("1" if v is True else ("" if v in (False, None) else v)))' "$1" "$2"
+}
+conf_get() {   # dotted key from rice.json
+    /usr/bin/python3 -c 'import json, os, sys
+try: d = json.load(open(os.path.expanduser("~/.config/rice-ml4w/rice.json")))
+except Exception: d = {}
+for k in sys.argv[1].split("."): d = d.get(k, "") if isinstance(d, dict) else ""
+print(d if isinstance(d, str) else "")' "$1"
+}
+same_server() { /usr/bin/python3 "$ROOT/bin/rice-trilium-app" same "$1" "$2"; }
+is_local_url() { case "$1" in http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) return 0 ;; esac; return 1; }
+start_app() { setsid -f /usr/bin/python3 "$ROOT/bin/rice-trilium-app" launch >/dev/null 2>&1 </dev/null; }
+app_label() { echo "$(jfield "$1" name) ($(jfield "$1" kind)$( v=$(jfield "$1" version); [ -n "$v" ] && echo " $v"))"; }
+etapi_code() {   # url [tokenfile] -> HTTP status of GET /etapi/app-info (000 = not reachable)
+    if [ -n "${2:-}" ]; then
+        curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H @<(printf 'Authorization: %s\n' "$(cat "$2")") "$1/etapi/app-info"
+    else
+        curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$1/etapi/app-info"
+    fi
+}
+
+cmd_trilium() {
+    local url="${1:-}" app sync="" kind="" local_url="" cand code where synced=0 islocal=0 warned=0 i
+    local new="$SHARED/trilium.token.new" src attempt rejects=()
+    app=$(tapp)
+    if [ "$app" != "{}" ]; then
+        sync=$(jfield "$app" syncServer); kind=$(jfield "$app" kind)
+        [ "$kind" != webapp ] && local_url="http://127.0.0.1:$(jfield "$app" port)"
+        echo "Trilium app on this laptop: $(app_label "$app")${sync:+, syncs with $sync}"
+    fi
+    if [ -z "$url" ]; then
+        # the URL already set up, the server the app syncs with, a tailnet host from rice.json
+        for cand in "$(conf_get trilium.url)" "$sync" "$(detect_trilium)"; do
+            [ -n "$cand" ] || continue
+            case "$(etapi_code "${cand%/}")" in 401|200) url="${cand%/}"; break ;; esac
+        done
+        if [ -z "$url" ]; then
+            url="${sync:-$(detect_trilium)}"
+            if [ -n "$url" ]; then
+                echo "WARNING: $url is not reachable right now (is Tailscale up?). Saving it anyway."; warned=1
+            elif [ -n "$local_url" ]; then
+                url="$local_url"
+                echo "No Trilium server found - using the Trilium app on this laptop (notes sync while the app is open)."
+            else
+                echo "Could not find Trilium. Give the URL: rice-ml4w trilium https://HOST:8451"; return 1
+            fi
+        fi
+    fi
+    url="${url%/}"
+    is_local_url "$url" && islocal=1
+    if [ $islocal = 1 ] && [ -n "$local_url" ] && [ "$(etapi_code "$url")" = 000 ]; then
+        printf 'Starting the Trilium app'
+        start_app
+        for i in $(seq 40); do sleep 1; [ "$(etapi_code "$url")" = 000 ] || break; printf .; done
+        echo
+    fi
+    code=$(etapi_code "$url")
+    case "$code" in
+        401) echo "Trilium answers at $url" ;;
+        000) [ $warned = 1 ] || echo "WARNING: $url is not reachable right now. Saving it anyway." ;;
+        *)   echo "WARNING: $url answered HTTP $code - is that the Trilium address?" ;;
+    esac
+    json_set "$CONF/rice.json" trilium.url "$url"
+
+    if [ $islocal = 1 ]; then
+        where="in the Trilium app"
+    elif [ -n "$sync" ] && same_server "$sync" "$url"; then
+        where="in the Trilium app on this laptop (it syncs the token to the server)"; synced=1
+    else
+        where="in Trilium in your browser: $url"
+        if [ -n "${DISPLAY:-}" ]; then
+            where="$where  (opening it now)"
+            setsid -f xdg-open "$url" >/dev/null 2>&1 </dev/null
+        fi
+    fi
+    echo
+    echo "Create a token $where:"
+    echo "  Options (top-left menu) -> ETAPI -> Create new ETAPI token (any name) -> copy it with Ctrl+C."
+    echo "It is picked up from the clipboard by itself (or paste it here + Enter). Nothing is shown."
+    printf 'Waiting for the token... '
+    for attempt in 1 2 3; do
+        src=$(/usr/bin/python3 "$ROOT/bin/rice-token-input" "$new" "${rejects[@]}") || {
+            rm -f "$new"; echo; echo "No token received - nothing changed. Run rice-ml4w trilium again when you have one."; return 1; }
+        echo "got it ($src)"
+        code=$(etapi_code "$url" "$new")
+        if [ "$code" = 401 ] && [ $synced = 1 ]; then
+            printf 'Waiting for the Trilium app to sync the token to the server (up to 3 min)'
+            for i in $(seq 36); do sleep 5; code=$(etapi_code "$url" "$new"); [ "$code" = 401 ] || break; printf .; done
+            echo
+        fi
+        case "$code" in
+            200) mv -f "$new" "$SHARED/trilium.token"; chmod 600 "$SHARED/trilium.token"
+                 echo "Token works. The notes widget connects within a few seconds (saved to $SHARED/trilium.token, mode 600)."
+                 return 0 ;;
+            401) rejects+=("--reject=$(sha256sum "$new" | cut -d' ' -f1)")
+                 if [ $islocal = 0 ] && [ -n "$local_url" ] && [ "$(etapi_code "$local_url" "$new")" = 200 ]; then
+                     echo "That token is from the Trilium app on this laptop and never reached $url."
+                     echo "Create it in Trilium in your browser instead ($url)."
+                 elif [ $synced = 1 ]; then
+                     echo "The server still rejects it, so the app has not synced it. Create the token in Trilium in your browser instead ($url)."
+                 else
+                     echo "Trilium rejected that token - it was probably copied incompletely. Create a new one and copy it."
+                 fi
+                 rm -f "$new"
+                 [ $attempt -lt 3 ] && printf 'Waiting for the token... ' ;;
+            *)   mv -f "$new" "$SHARED/trilium.token"; chmod 600 "$SHARED/trilium.token"
+                 echo "Saved, but $url could not check it right now (HTTP $code). The widget retries every minute."
+                 return 0 ;;
+        esac
+    done
+    echo "Nothing changed. Run rice-ml4w trilium again to retry."
+    return 1
+}
+
+# Open a note "in Trilium": the Trilium app when it shows the same notes, otherwise the web version
+cmd_trilium_open() {
+    local id="${1:-}" url app sync kind
+    url=$(conf_get trilium.url)
+    app=$(tapp)
+    if [ "$app" != "{}" ]; then
+        sync=$(jfield "$app" syncServer); kind=$(jfield "$app" kind)
+        if [ -z "$url" ] || [ "$kind" = webapp ] || is_local_url "$url" || { [ -n "$sync" ] && same_server "$sync" "$url"; }; then
+            start_app
+            return 0
+        fi
+    fi
+    [ -n "$url" ] || { echo "Trilium is not set up - run: rice-ml4w trilium"; return 1; }
+    setsid -f xdg-open "$url/#root/$id" >/dev/null 2>&1 </dev/null
+}
+
+cmd_terminal() {
+    local t
+    t=$(/usr/bin/python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.config/rice-ml4w/rice.json"))).get("terminal",""))' 2>/dev/null)
+    for c in "$t" alacritty x-terminal-emulator gnome-terminal xterm; do
+        [ -n "$c" ] && command -v "${c%% *}" >/dev/null && exec $c
+    done
+}
+
+cmd_browser() {
+    local d
+    d=$(xdg-settings get default-web-browser 2>/dev/null)
+    [ -n "$d" ] && exec gtk-launch "${d%.desktop}"
+    exec x-www-browser
+}
+
+cmd_doctor() {
+    local ok=1
+    check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1${3:+  ->  $3}"; ok=0; fi; }
+    echo "ML4W style doctor"
+    check "X11 session" '[ "${XDG_SESSION_TYPE:-x11}" = x11 ]' "log in with the Cinnamon (X11) session, not Wayland"
+    check "Quickshell built" '"$QS" --version' "reinstall the Gruvbox rice"
+    check "python3-xlib" '/usr/bin/python3 -c "import Xlib"' "sudo apt install python3-xlib"
+    check "python3-gi" '/usr/bin/python3 -c "from gi.repository import Gio"' "sudo apt install python3-gi"
+    check "JetBrainsMono Nerd Font" 'fc-list : family | grep -i "JetBrainsMono Nerd Font" >/dev/null' "re-reinstall the Gruvbox rice"
+    check "pactl" 'command -v pactl' "sudo apt install pulseaudio-utils"
+    check "zenity (file picker)" 'command -v zenity' "sudo apt install zenity"
+    check "xdotool (focus fallback)" 'command -v xdotool' "sudo apt install xdotool"
+    check "autostart entry" '[ -f "$AUTOSTART" ]' "rice-ml4w enable"
+    check "session running" 'session_running' "rice-ml4w start"
+    check "tiler responding" '/usr/bin/python3 "$ROOT/bin/rice-wm" state' "rice-ml4w log wm"
+    check "Trilium token" '[ -s "$SHARED/trilium.token" ]' "rice-ml4w trilium"
+    local app turl code aver sver
+    app=$(tapp)
+    if [ "$app" != "{}" ]; then
+        aver=$(jfield "$app" version)
+        echo "  info  Trilium app: $(app_label "$app"), $( [ -n "$(jfield "$app" syncServer)" ] && echo "syncs with $(jfield "$app" syncServer)" || echo "no sync server set")"
+    else
+        echo "  info  no Trilium app on this laptop: the open button uses Trilium in the browser"
+    fi
+    turl=$(conf_get trilium.url)
+    if [ -n "$turl" ] && [ -s "$SHARED/trilium.token" ]; then
+        code=$(etapi_code "$turl" "$SHARED/trilium.token")
+        case "$code" in
+            200) echo "  ok    Trilium accepts the token ($turl)"
+                 sver=$(curl -s --max-time 10 -H @<(printf 'Authorization: %s\n' "$(cat "$SHARED/trilium.token")") "$turl/etapi/app-info" | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin).get("appVersion", ""))' 2>/dev/null)
+                 if [ "$app" != "{}" ] && [ "$(jfield "$app" kind)" != webapp ] && ! is_local_url "$turl" && [ -n "${aver:-}" ] && [ -n "$sver" ] && [ "${aver%.*}" != "${sver%.*}" ]; then
+                     echo "  info  Trilium app $aver vs server $sver: if the app stops syncing, update it to $sver"
+                 fi ;;
+            401) echo "  FAIL  Trilium rejects the saved token ($turl)  ->  rice-ml4w trilium"; ok=0 ;;
+            *)   echo "  info  Trilium not reachable right now ($turl): new notes wait in the offline queue" ;;
+        esac
+    fi
+    command -v yt-dlp >/dev/null && echo "  ok    yt-dlp (YouTube links in the player)" || echo "  info  yt-dlp not installed: YouTube links will not play in the built-in player (pipx install yt-dlp)"
+    [ $ok = 1 ] && echo "All good." || return 1
+}
+
+case "${1:-}" in
+    enable) cmd_enable ;;
+    try) shift; cmd_try "$@" ;;
+    keep) cmd_keep ;;
+    back|disable) shift; cmd_back "$@" ;;
+    check) exec "$ROOT/bin/rice-check" ;;
+    selftest) shift; exec /usr/bin/python3 "$ROOT/tests/selftest.py" "$@" ;;
+    memory) shift; cmd_memory "$@" ;;
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    restart) cmd_restart ;;
+    status) cmd_status ;;
+    log) shift; cmd_log "$@" ;;
+    trilium) shift; cmd_trilium "$@" ;;
+    trilium-open) shift; cmd_trilium_open "$@" ;;
+    keys) /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" keys ;;
+    theme|style) shift; exec /usr/bin/python3 "$ROOT/bin/rice-style" "$@" ;;
+    panel) shift; /usr/bin/python3 "$ROOT/cinnamon/rice-cinnamon" panel "${1:-off}" ;;
+    doctor) cmd_doctor ;;
+    screenshot) shift
+        f=""; extra=()
+        for a in "$@"; do case "$a" in --*) extra+=("$a") ;; *) f="$a" ;; esac; done
+        exec /usr/bin/python3 "$ROOT/bin/rice-shot" "${f:-$HOME/Pictures/rice-ml4w-$(date +%Y%m%d-%H%M%S).png}" "${extra[@]}" ;;
+    terminal) cmd_terminal ;;
+    browser) cmd_browser ;;
+    files) exec "$ROOT/bin/rice-launch" Files $(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("fileManager") or "nemo")' "$CONF/rice.json" 2>/dev/null || echo nemo) ;;
+    filecheck) shift; exec /usr/bin/python3 "$ROOT/bin/rice-filecheck" "$@" ;;
+    uninstall) exec "$ROOT/uninstall.sh" ;;
+    *) usage ;;
+esac

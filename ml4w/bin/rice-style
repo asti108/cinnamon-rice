@@ -1,0 +1,360 @@
+#!/usr/bin/python3
+"""rice-ml4w theme - colours from the wallpaper, dark/light, wallpaper, bar and dock.
+
+  status                       what is active
+  dark | light | toggle        colour mode
+  wallpaper FILE               set the wallpaper and take the colours from it
+  random                       random wallpaper from the picker's folders
+  colors on|off                follow the wallpaper / keep the current colours
+  opacity 0.5-1                how see-through bar, cards and dock are
+  bar pill|expanded|fullwidth  pill: opens when the mouse is over it, fullwidth: edge to edge
+  dock auto|always|off         auto: under the windows, always: keeps its own space
+  pins APP APP ...             apps kept in the dock (.desktop names; none: browser, terminal, files)
+  widgets on|off               media and notes widgets on the desktop
+  folder DIR                   extra wallpaper folder for the picker
+  list                         (picker) one JSON line per wallpaper, creates thumbnails
+  init                         (enable) first colours, from your current wallpaper
+
+Settings live in ~/.config/rice-ml4w/rice.json, the generated colours in
+~/.local/state/rice-ml4w/palette.json. Cinnamon's own settings are only touched while the style
+is enabled, through rice-cinnamon, which remembers every original value.
+"""
+import fcntl
+import hashlib
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+from urllib.parse import unquote, urlparse
+
+ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+CONF = os.path.expanduser("~/.config/rice-ml4w/rice.json")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "rice-ml4w")
+PALETTE = os.path.join(STATE, "palette.json")
+THUMBS = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "rice-ml4w", "thumbs")
+JOURNAL = os.path.expanduser("~/.local/state/rice-ml4w/cinnamon-journal.json")
+IMAGES = (".jpg", ".jpeg", ".png", ".webp")
+MAX_WALLPAPERS = 300          # thumbnails are ~25 kB each, so the cache stays under ~8 MB
+DEFAULTS = {"mode": "dark", "fromWallpaper": True, "opacity": 0.9, "dock": "auto", "bar": "expanded", "wallpaper": "", "folder": ""}
+
+
+def die(msg):
+    print("rice-style: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+# ------------------------------------------------------------------ config
+def load():
+    try:
+        with open(CONF) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        d = {}
+    except ValueError as e:
+        die(f"{CONF} is not valid JSON ({e}) - fix it first, nothing was changed")
+    if not isinstance(d, dict):
+        die(f"{CONF} does not hold a JSON object - fix it first, nothing was changed")
+    return d
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def look(d):
+    v = d.get("ml4w")
+    out = dict(DEFAULTS)
+    if isinstance(v, dict):
+        out.update({k: v[k] for k in DEFAULTS if k in v})
+    return out
+
+
+# ------------------------------------------------------------------ OKLCH -> sRGB
+def oklab(r, g, b):
+    def lin(c):
+        c /= 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = lin(r), lin(g), lin(b)
+    l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
+    m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
+    s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1 / 3)
+    return (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+
+
+def hexcolor(L, C, hue):
+    """OKLCH to #rrggbb; chroma is lowered until the colour exists in sRGB."""
+    h = math.radians(hue)
+    while True:
+        a, b = C * math.cos(h), C * math.sin(h)
+        l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+        m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+        s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+        rgb = (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+               -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+               -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
+        if C <= 0 or all(-0.0005 <= c <= 1.0005 for c in rgb):
+            break
+        C = max(0, C - 0.004)
+    out = []
+    for c in rgb:
+        c = min(1, max(0, c))
+        c = 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+        out.append(round(c * 255))
+    return "#%02x%02x%02x" % tuple(out)
+
+
+# ------------------------------------------------------------------ colours from an image
+def pixbuf(path, w, h, keep=True):
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+    return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, keep)
+
+
+def seed(path):
+    """(hue, chroma) of the colour that stands out most in the image."""
+    pb = pixbuf(path, 96, 96, False)
+    data, stride, n = pb.get_pixels(), pb.get_rowstride(), pb.get_n_channels()
+    bins = [[0.0, 0.0, 0.0] for _ in range(36)]
+    for y in range(pb.get_height()):
+        for x in range(pb.get_width()):
+            i = y * stride + x * n
+            L, a, b = oklab(data[i], data[i + 1], data[i + 2])
+            c = math.hypot(a, b)
+            if L < 0.12 or L > 0.97 or c < 0.015:
+                continue
+            w = c * (1 - abs(L - 0.6))          # colourful mid-tones count most
+            k = bins[int((math.degrees(math.atan2(b, a)) % 360) // 10)]
+            k[0] += w
+            k[1] += w * a
+            k[2] += w * b
+    total = sum(k[0] for k in bins)
+    if total < 4:                               # black & white picture: neutral with a hint of teal
+        return 195.0, 0.02
+    smooth = [bins[i][0] + 0.6 * (bins[i - 1][0] + bins[(i + 1) % 36][0]) for i in range(36)]
+    i = max(range(36), key=smooth.__getitem__)
+    near = [bins[i - 1], bins[i], bins[(i + 1) % 36]]
+    w = sum(k[0] for k in near)
+    a, b = sum(k[1] for k in near) / w, sum(k[2] for k in near) / w
+    return math.degrees(math.atan2(b, a)) % 360, math.hypot(a, b)
+
+
+def palette(hue, chroma, mode):
+    soft = min(1.0, chroma / 0.06)              # greyish pictures give greyish colours
+    tint = 0.016 * soft
+    if mode == "light":
+        ramp = dict(bg0h=.985, bg0=.965, bg1=.925, bg2=.875, bg3=.80, bg4=.62, gray=.56, fg4=.47, fg3=.42, fg2=.36, fg=.27, fg0=.19)
+        aL, aC, sL, sC = .47, .105, .52, .14
+    else:
+        ramp = dict(bg0h=.145, bg0=.18, bg1=.245, bg2=.31, bg3=.39, bg4=.56, gray=.62, fg4=.73, fg3=.79, fg2=.86, fg=.92, fg0=.97)
+        aL, aC, sL, sC = .83, .105, .78, .12
+    p = {k: hexcolor(L, tint * (1.4 if k.startswith("bg") else 1), hue) for k, L in ramp.items()}
+    p["accent"] = hexcolor(aL, aC * max(0.25, soft), hue)
+    p["accent2"] = hexcolor(aL, aC * 0.8 * max(0.25, soft), hue + 50)
+    p["blue"] = p["aqua"] = p["accent"]
+    p["purple"] = p["accent2"]
+    for name, h in (("red", 25), ("orange", 55), ("yellow", 88), ("green", 150)):
+        p[name] = hexcolor(sL, sC, h)
+    return p
+
+
+def make_palette(d):
+    c = look(d)
+    hue, chroma = 195.0, 0.1
+    old = {}
+    try:
+        with open(PALETTE) as f:
+            old = json.load(f)
+        hue, chroma = float(old["hue"]), float(old["chroma"])
+    except (OSError, ValueError, KeyError, TypeError):
+        old = {}
+    if (c["fromWallpaper"] or not old) and c["wallpaper"] and os.path.isfile(c["wallpaper"]):
+        try:
+            hue, chroma = seed(c["wallpaper"])
+        except Exception as e:
+            print(f"rice-style: could not read colours from {c['wallpaper']}: {e}", file=sys.stderr)
+    mode = "light" if c["mode"] == "light" else "dark"
+    write_json(PALETTE, {"mode": mode, "hue": round(hue, 2), "chroma": round(chroma, 4),
+                         "colors": palette(hue, chroma, mode)})
+
+
+# ------------------------------------------------------------------ wallpapers
+def current_wallpaper():
+    try:
+        from gi.repository import Gio
+        src = Gio.SettingsSchemaSource.get_default()
+        if not src or not src.lookup("org.cinnamon.desktop.background", True):
+            return ""
+        uri = Gio.Settings.new("org.cinnamon.desktop.background").get_string("picture-uri")
+    except Exception:
+        return ""
+    path = unquote(urlparse(uri).path) if uri.startswith("file://") else uri
+    return path if os.path.isfile(path) else ""
+
+
+def pictures_dir():
+    try:
+        p = subprocess.run(["xdg-user-dir", "PICTURES"], capture_output=True, text=True, timeout=5).stdout.strip()
+        if p and os.path.realpath(p) != os.path.realpath(os.path.expanduser("~")):
+            return p
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.path.expanduser("~/Pictures")
+
+
+def wallpapers(d):
+    """Pictures from wallpaper folders only - your photo folders are never listed."""
+    pics = pictures_dir()
+    c = look(d)
+    dirs = [os.path.expanduser(c["folder"])] if c["folder"] else []
+    dirs += [os.path.join(pics, n) for n in ("wallpaper", "wallpapers", "Wallpaper", "Wallpapers")]
+    dirs += [os.path.join(ROOT, "share", "wallpapers"), "/usr/share/backgrounds"]
+    seen, out = set(), []
+
+    def add(p):
+        r = os.path.realpath(p)
+        if r not in seen and len(out) < MAX_WALLPAPERS:
+            seen.add(r)
+            out.append(p)
+    for base in dirs:
+        for folder, subdirs, files in os.walk(base):
+            subdirs.sort()
+            if folder[len(base):].count(os.sep) >= 3:
+                subdirs[:] = []
+            for f in sorted(files, key=str.lower):
+                if f.lower().endswith(IMAGES):
+                    add(os.path.join(folder, f))
+    p = c["wallpaper"]                          # the one in use, wherever it is stored
+    if p and os.path.isfile(p) and os.path.realpath(p) not in seen:
+        out.insert(0, p)
+    return out
+
+
+def list_wallpapers(d):
+    os.makedirs(THUMBS, exist_ok=True)
+    keep = set()
+    for p in wallpapers(d):
+        try:
+            st = os.stat(p)
+            name = hashlib.sha1(f"{p}|{st.st_mtime_ns}|{st.st_size}|480".encode()).hexdigest() + ".jpg"
+            thumb = os.path.join(THUMBS, name)
+            if not os.path.exists(thumb):
+                pb = pixbuf(p, 480, 300)
+                if pb.get_has_alpha():
+                    pb = pb.composite_color_simple(pb.get_width(), pb.get_height(), 2, 255, 16, 0x202020, 0x202020)
+                pb.savev(thumb + ".tmp", "jpeg", ["quality"], ["82"])
+                os.replace(thumb + ".tmp", thumb)
+        except Exception:
+            continue                             # unreadable picture: leave it out
+        keep.add(name)
+        print(json.dumps({"path": p, "name": os.path.splitext(os.path.basename(p))[0], "thumb": thumb}), flush=True)
+    for f in os.listdir(THUMBS):                 # thumbnails of deleted or changed pictures
+        if f not in keep:
+            os.unlink(os.path.join(THUMBS, f))
+
+
+# ------------------------------------------------------------------ commands
+def apply_cinnamon():
+    """Window/icon theme, dark-light preference and wallpaper - only while the rice is enabled."""
+    if os.path.exists(JOURNAL):
+        subprocess.run(["/usr/bin/python3", os.path.join(ROOT, "cinnamon", "rice-cinnamon"), "look"],
+                       check=False, stdout=subprocess.DEVNULL)
+
+
+def set_wallpaper(d, path):
+    path = os.path.realpath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        die(f"no such file: {path}")
+    try:
+        pixbuf(path, 16, 16)
+    except Exception as e:
+        die(f"not a picture I can read: {path} ({e})")
+    d.setdefault("ml4w", {})["wallpaper"] = path
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    arg = argv[2] if len(argv) > 2 else ""
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "list":
+        list_wallpapers(load())
+        return 0
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, ".style.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        d = load()
+        if not isinstance(d.get("ml4w"), dict):
+            d["ml4w"] = {}
+        m = d["ml4w"]
+        recolor = cinnamon = False
+        if cmd == "status":
+            c = look(d)
+            print(f"mode: {c['mode']}, colours from wallpaper: {'on' if c['fromWallpaper'] else 'off'}, "
+                  f"opacity: {c['opacity']}, bar: {c['bar']}, dock: {c['dock']}\nwallpaper: {c['wallpaper'] or '(none)'}")
+            return 0
+        if cmd == "init":
+            if not (m.get("wallpaper") and os.path.isfile(m["wallpaper"])):
+                m["wallpaper"] = current_wallpaper() or os.path.join(ROOT, "share", "wallpapers", "teal-streaks.jpg")
+            recolor = True
+        elif cmd in ("dark", "light", "toggle"):
+            m["mode"] = ("dark" if m.get("mode") == "light" else "light") if cmd == "toggle" else cmd
+            recolor = cinnamon = True
+        elif cmd in ("wallpaper", "random"):
+            if cmd == "random":
+                cur = look(d)["wallpaper"]
+                pool = [p for p in wallpapers(d) if os.path.realpath(p) != os.path.realpath(cur or "/")]
+                if not pool:
+                    die("no other wallpaper found")
+                arg = random.choice(pool)
+            if not arg:
+                die("which file?")
+            set_wallpaper(d, arg)
+            recolor = cinnamon = True
+        elif cmd == "colors" and arg in ("on", "off"):
+            m["fromWallpaper"] = arg == "on"
+            recolor = cinnamon = True
+        elif cmd == "opacity":
+            try:
+                m["opacity"] = round(min(1.0, max(0.5, float(arg))), 2)
+            except ValueError:
+                die("opacity needs a number from 0.5 to 1")
+        elif cmd == "bar" and arg in ("pill", "expanded", "fullwidth"):
+            m["bar"] = arg
+        elif cmd == "refresh":
+            recolor = cinnamon = True
+        elif cmd == "pins":
+            d["dockApps"] = argv[2:]
+        elif cmd == "dock" and arg in ("auto", "always", "off"):
+            m["dock"] = arg
+        elif cmd == "folder":
+            path = os.path.realpath(os.path.expanduser(arg)) if arg else ""
+            if path and not os.path.isdir(path):
+                die(f"no such folder: {path}")
+            m["folder"] = path
+        elif cmd == "widgets" and arg in ("on", "off"):
+            if not isinstance(d.get("desktop"), dict):
+                d["desktop"] = {}
+            d["desktop"]["widgets"] = arg == "on"
+        else:
+            print(__doc__.strip())
+            return 2
+        if recolor:
+            make_palette(d)                              # before the config, so the shell never shows old colours
+        write_json(CONF, d)
+        if cinnamon:
+            apply_cinnamon()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

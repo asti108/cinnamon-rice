@@ -1,0 +1,167 @@
+#!/usr/bin/python3
+"""Why does Files (nemo) open slowly or not at all? Read-only, about a minute.
+
+rice-ml4w filecheck         times every place Files looks at while opening a window, and Files itself
+rice-ml4w filecheck --fix   detaches only network drives that do not answer (your files on the other
+                            computer are not touched) and restarts Files if none of its windows is open
+Prints no names of bookmarks, files or folders, except mount points."""
+import glob, os, re, shutil, subprocess, sys, time
+
+HOME, UID = os.path.expanduser("~"), os.getuid()
+NET = re.compile(r"^(fuse\.(?!portal|gvfsd|snapfuse|lxcfs|.*appimage)|nfs|cifs|smb|9p|davfs|ceph|curlftpfs)", re.I)
+FIX = "--fix" in sys.argv
+
+
+def run(*a, t=5):
+    """(seconds, output); seconds None = no answer in time"""
+    t0 = time.time()
+    p = subprocess.Popen(a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out = p.communicate(timeout=t)[0]
+        return time.time() - t0, out
+    except subprocess.TimeoutExpired:
+        p.kill()                      # may hang in the kernel on a dead drive: do not wait for it
+        return None, ""
+
+
+def show(name, sec, note=""):
+    state = "NO ANSWER" if sec is None else "SLOW     " if sec > 1.5 else "ok       "
+    print(f"  {state} {name}" + (f" ({sec:.1f} s)" if sec and sec > 0.5 else "") + (f"  {note}" if note else ""), flush=True)
+    if state.strip() != "ok":
+        bad.append(name)
+
+
+bad, dead = [], []
+
+
+def unesc(s): return re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), s)
+
+
+def pids():
+    out = subprocess.run(["pgrep", "-u", str(UID), "-x", "nemo"], capture_output=True, text=True).stdout.split()
+    return [int(x) for x in out]
+
+
+def windows():
+    """normal Files windows, by window class (asks the X server, not Files)"""
+    r = subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST"], capture_output=True, text=True).stdout
+    n = set()
+    for w in re.findall(r"0x[0-9a-f]+", r):
+        c = subprocess.run(["xprop", "-id", w, "WM_CLASS"], capture_output=True, text=True).stdout.lower()
+        if '"nemo"' in c and "nemo-desktop" not in c:
+            n.add(w)
+    return n
+
+
+def proc(p):
+    rd = lambda f: open(f"/proc/{p}/{f}").read().strip()
+    try:
+        age = subprocess.run(["ps", "-o", "etimes=", "-p", str(p)], capture_output=True, text=True).stdout.strip()
+        return f"state {rd('stat').rsplit(')', 1)[1].split()[0]}, waits in {rd('wchan') or '-'}, running for {int(age or 0) // 60} min"
+    except OSError:
+        return "gone"
+
+
+print("== network drives")
+mounts = [l.split() for l in open("/proc/self/mounts")]
+nets = [(unesc(m[1]), m[2]) for m in mounts if NET.match(m[2])]
+for path, kind in nets:
+    s, _ = run("stat", "-f", path, t=5)
+    show(f"{path} [{kind}]", s)
+    if s is None:
+        dead.append((path, kind))
+if not nets:
+    print("  none mounted")
+autos = [unesc(m[1]) for m in mounts if m[2] == "autofs" and not m[1].startswith("/proc")]
+if autos:
+    print(f"  --        mounted on demand: {', '.join(autos)}")
+
+print("== places Files shows")
+for name, a in (("mounted places (gvfs)", ("gio", "mount", "-l")), ("rubbish bin", ("gio", "info", "trash:///")),
+                ("home folder", ("ls", "-la", HOME)), ("gvfs folder", ("ls", f"/run/user/{UID}/gvfs"))):
+    show(name, run(*a, t=8)[0])
+books = []
+for f in (HOME + "/.config/gtk-3.0/bookmarks", HOME + "/.gtk-bookmarks"):
+    if os.path.exists(f):
+        books = [l.split()[0] for l in open(f, errors="replace") if l.strip()]
+        break
+for i, b in enumerate(books, 1):
+    show(f"bookmark {i} of {len(books)} [{b.split(':')[0]}]", run("gio", "info", b, t=6)[0])
+for d in sorted(glob.glob(HOME + "/*") + glob.glob(HOME + "/.*")):
+    if os.path.islink(d):
+        s, _ = run("stat", "-L", d, t=4)
+        if s is None or s > 1.5:
+            show("a link in your home folder", s)
+
+print("== Files itself")
+desktop = subprocess.run(["pgrep", "-u", str(UID), "-xc", "nemo-desktop"], capture_output=True, text=True).stdout.strip()
+print(f"  --        nemo-desktop running: {desktop}, windows open: {len(windows())}, processes: {len(pids())}")
+for p in pids():
+    print(f"  --        process: {proc(p)}")
+if pids():
+    show("answers to requests", run("gdbus", "call", "--session", "--timeout", "8", "--dest", "org.Nemo", "--object-path", "/org/Nemo", "--method", "org.gtk.Actions.List", t=9)[0])
+ext = sorted({os.path.basename(x).split(".")[0] for x in glob.glob("/usr/lib/*/nemo/extensions-3.0/*.so") + glob.glob("/usr/share/nemo-python/extensions/*.py") + glob.glob(HOME + "/.local/share/nemo-python/extensions/*.py")})
+print(f"  --        extensions: {', '.join(ext) or 'none'}")
+for name, url in (("window for the home folder", HOME), ("window for an empty folder", None)):
+    tmp = None
+    if url is None:
+        import tempfile
+        url = tmp = tempfile.mkdtemp(prefix="rice-filecheck-")
+    old, t0 = windows(), time.time()
+    client = subprocess.Popen(["nemo", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=HOME)
+    waits, new = {}, set()
+    while time.time() - t0 < 35 and not new:
+        time.sleep(0.25)
+        new = windows() - old
+        for p in pids():
+            try:
+                w = open(f"/proc/{p}/wchan").read().strip(); waits[w] = waits.get(w, 0) + 1
+            except OSError:
+                pass
+    s = time.time() - t0 if new else None
+    show(name, s, "" if new and s < 1.5 else "waited in: " + ", ".join(f"{k} {v}x" for k, v in sorted(waits.items(), key=lambda x: -x[1])[:4]))
+    if not new and len(pids()) > 1 and client.poll() is None:
+        client.kill()                 # only the request that nobody answered
+    time.sleep(0.5)
+    for w in new:
+        subprocess.run(["xdotool", "windowquit", w], stderr=subprocess.DEVNULL)
+    time.sleep(0.7)
+    if tmp:
+        os.rmdir(tmp)
+
+print("== messages of Files in the last 2 hours")
+out = subprocess.run("journalctl --user -q --since -2h -o cat _COMM=nemo 2>/dev/null; journalctl --user -q --since -2h -o cat -g 'org.Nemo|gvfs.*(fail|timed)' 2>/dev/null",
+                     shell=True, capture_output=True, text=True).stdout
+seen = {}
+for l in out.splitlines():
+    l = re.sub(r"(file|sftp|smb|dav)s?://\S+|/(home|media|mnt|run)/\S+", "<path>", l)[:180]
+    l = re.sub(r"\b\d{3,}\b", "N", re.sub(r"\d\d:\d\d:\d\d[.\d]*", "", l)); seen[l] = seen.get(l, 0) + 1
+for l, n in sorted(seen.items(), key=lambda x: -x[1])[:8]:
+    print(f"  {n}x {l}")
+if not seen:
+    print("  none")
+
+if FIX:
+    print("== fixing")
+    for path, kind in dead:
+        if kind.startswith("fuse"):
+            for tool in ("fusermount3", "fusermount"):
+                if shutil.which(tool):
+                    run(tool, "-uz", path, t=8)
+                    break
+            gone = not any(unesc(l.split()[1]) == path for l in open("/proc/self/mounts"))
+            print(f"  {'detached' if gone else 'could NOT detach'}: {path}")
+        else:
+            print(f"  needs your password: sudo umount -l '{path}'")
+    if windows():
+        print("  Files has windows open, not restarted. If they do not react and nothing is being copied:  pkill -9 -x nemo")
+    else:
+        for p in pids():
+            os.kill(p, 15)
+        time.sleep(2)
+        for p in pids():
+            os.kill(p, 9)
+        print("  Files restarted: it starts fresh next time")
+print(("CAUSE LIKELY: " + "; ".join(bad)) if bad else "RESULT: everything answered quickly")
+if dead and not FIX:
+    print("To detach the dead drive: rice-ml4w filecheck --fix")

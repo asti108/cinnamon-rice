@@ -1,0 +1,120 @@
+#!/usr/bin/python3
+"""rice-files nemo [ARGS] - opens Files and repairs the case where its window never comes.
+
+Files waits for gvfs (rubbish bin, drives, network places) before it shows a window, so one hanging gvfs
+helper keeps every window away. If no window comes, the helpers are ended one at a time - they start again
+when needed - until it does. Helpers that hold a phone or network drive are left alone. The one that was
+stuck is written to ~/.local/state/rice-ml4w/logs/launch.log."""
+import os, re, signal, subprocess as S, sys, time
+
+PATIENCE = 9                                   # a slow but healthy first start takes about 3 s
+HELPERS = ("gvfsd-trash", "gvfsd-network", "gvfsd-dnssd", "gvfsd-recent", "gvfsd-computer", "gvfsd-burn", "gvfsd-metadata",
+           "gvfs-udisks2-volume-monitor", "gvfs-mtp-volume-monitor", "gvfs-gphoto2-volume-monitor",
+           "gvfs-afc-volume-monitor", "gvfs-goa-volume-monitor")
+UID = os.getuid()
+LOG = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "rice-ml4w", "logs", "launch.log")
+
+
+def text(*a, t=6):
+    try:
+        return S.run(a, capture_output=True, text=True, timeout=t).stdout
+    except (OSError, S.SubprocessError):
+        return ""
+
+
+def windows():
+    ids = re.findall(r"0x[0-9a-f]+", text("xprop", "-root", "_NET_CLIENT_LIST"))
+    return {w for w in ids if '"nemo"' in text("xprop", "-id", w, "WM_CLASS").lower()}
+
+
+def came(before, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if windows() - before:
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def processes():
+    """{program: pid} of your own processes"""
+    r = {}
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.stat(f"/proc/{p}").st_uid == UID:
+                r[os.path.basename(open(f"/proc/{p}/cmdline").read().split("\0")[0])] = int(p)
+        except OSError:
+            pass
+    return r
+
+
+def log(msg):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%F %T ") + msg + "\n")
+
+
+def tell(title, msg):
+    S.run(["notify-send", "-i", "system-file-manager", title, msg], stderr=S.DEVNULL, check=False)
+
+
+def start(cmd):
+    return S.Popen(cmd, stdin=S.DEVNULL, stdout=S.DEVNULL, stderr=S.DEVNULL, start_new_session=True)
+
+
+def main():
+    cmd = sys.argv[1:] or ["nemo"]
+    before = windows()
+    try:
+        p = start(cmd)
+    except OSError as e:
+        log(f"Files did not start: {e.strerror}"); tell("Files did not start", e.strerror); return 1
+    if came(before, PATIENCE):
+        return 0
+    if p.poll():
+        log(f"nemo ended with code {p.returncode}"); tell("Files did not start", f"It ended with code {p.returncode}"); return 1
+    lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "rice-ml4w-files.lock")
+    import fcntl
+    f = open(lock, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)       # several clicks: one repair
+    except OSError:
+        return 0
+    tell("Files is not responding", "Repairing it, this takes a few seconds")
+    fixed = None
+    running = processes()
+    for name in HELPERS:
+        pid = running.get(name)
+        if not pid:
+            continue
+        try:
+            state = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+            wait = open(f"/proc/{pid}/wchan").read().strip() or "-"
+            age = text("ps", "-o", "etime=", "-p", str(pid)).strip()
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            continue
+        if came(before, 2.5):
+            fixed = f"{name} (state {state}, waits in {wait}, running for {age})"
+            break
+    # gvfsd itself carries phones and network drives: only when nothing is mounted through it
+    if not fixed and "->" not in text("gio", "mount", "-l", t=4).replace("-> file://", ""):
+        if text("systemctl", "--user", "is-active", "gvfs-daemon.service").strip() == "active":
+            text("systemctl", "--user", "restart", "gvfs-daemon.service", t=15)
+        elif running.get("gvfsd"):
+            os.kill(running["gvfsd"], signal.SIGKILL)
+        if came(before, 4):
+            fixed = "gvfsd"
+        elif not before:                                    # no window of Files open: start it afresh
+            text("pkill", "-u", str(UID), "-x", "nemo"); time.sleep(1.2)
+            start(cmd)
+            if came(before, PATIENCE):
+                fixed = "gvfsd, and Files started again"
+    if fixed:
+        log(f"Files was stuck, repaired by restarting {fixed}"); tell("Files works again", f"Stuck part: {fixed.split(' (')[0]}")
+        return 0
+    log("Files is stuck, no repair helped"); tell("Files does not open", "Details: run  rice-ml4w filecheck  in a terminal")
+    return 1
+
+
+sys.exit(main())

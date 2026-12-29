@@ -1,0 +1,50 @@
+#!/usr/bin/python3
+"""Put the desktop settings back exactly as saved by `rice-ml4w enable`.
+rice-snapshot restore DCONF_DUMP   resets keys that were not set then and rewrites changed ones
+rice-snapshot diff DCONF_DUMP      only lists what differs"""
+import subprocess
+import sys
+
+SCOPE = ("org/cinnamon", "org/gnome/desktop", "org/nemo/desktop", "org/x")
+
+
+def parse(text):
+    out, sec = {}, None
+    for line in text.splitlines():
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1]
+        elif "=" in line and sec is not None and any(sec == s or sec.startswith(s + "/") for s in SCOPE):
+            k, v = line.split("=", 1)
+            out["/" + sec + "/" + k] = v
+    return out
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ("restore", "diff"):
+        print(__doc__)
+        return 2
+    with open(sys.argv[2]) as f:
+        old = parse(f.read())
+    if not old:
+        print("the saved copy is empty - nothing done")
+        return 1
+    now = parse(subprocess.run(["dconf", "dump", "/"], capture_output=True, text=True, check=True).stdout)
+    changed = [k for k, v in old.items() if now.get(k) != v]
+    extra = [k for k in now if k not in old]
+    if sys.argv[1] == "diff":
+        print("\n".join(sorted(changed + extra)))
+        return 0
+    failed = 0
+    last = "/org/cinnamon/desktop/keybindings/custom-list"      # Cinnamon re-reads all shortcuts on this one
+    if last in changed:
+        changed.remove(last)
+        changed.append(last)
+    for k in extra:
+        failed += subprocess.run(["dconf", "reset", k]).returncode != 0
+    for k in changed:
+        failed += subprocess.run(["dconf", "write", k, old[k]]).returncode != 0
+    print(f"{len(changed) + len(extra)} setting(s) put back from the saved copy" + (f", {failed} failed" if failed else ""))
+    return 1 if failed else 0
+
+
+sys.exit(main())
