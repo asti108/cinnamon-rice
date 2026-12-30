@@ -77,3 +77,10 @@ Wallpapers come from `~/Pictures/wallpaper(s)`, the included ones, `/usr/share/b
 Files waits for gvfs (rubbish bin, drives) before it shows a window. When you open it from the dock, the launcher or
 with Super+E and no window comes within 9 seconds, `rice-files` restarts the hanging gvfs helper and writes its name to
 `rice-ml4w log launch`. `rice-ml4w filecheck` measures the rest.
+
+## Bluetooth headset
+
+The Bluetooth icon in the bar opens the Bluetooth manager; it is blue while a headset is connected. Mint's own icon is
+hidden so there is only one (`rice-ml4w tray show blueman` brings it back). A headset that connects in telephone quality
+is switched to music quality, or to the profile you last chose in the Bluetooth manager - except while an app records.
+The sidebar (Super+S) has a Music / Call switch. Connected but silent? `rice-ml4w headset repair` pairs it again.

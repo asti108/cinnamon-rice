@@ -35,6 +35,7 @@ rice-ml4w <command>
   start|stop|restart|status|doctor
   memory            memory used by the rice
   tray              list the tray icons in the bar; tray hide NAME | tray show NAME
+  headset [music|call|repair]   Bluetooth headset: sound profile, or pair it again when it stays silent
   filecheck [--fix] Files (nemo) opens slowly or not at all: find out why
   selftest          press through every part for about 2 minutes and report; settings are put back afterwards
   log [-f] shell|wm|launch show (or follow) a log
@@ -495,6 +496,7 @@ case "${1:-}" in
                 /usr/bin/python3 "$ROOT/bin/rice-style" "tray-$2" "$3" >/dev/null; sleep 1 ;;
         esac
         "$ROOT/bin/rice-ipc" info traylist | column -t -s "$(printf '\t')" ;;
+    headset) shift; exec /usr/bin/python3 "$ROOT/bin/rice-headset" "$@" ;;
     filecheck) shift; exec /usr/bin/python3 "$ROOT/bin/rice-filecheck" "$@" ;;
     uninstall) exec "$ROOT/uninstall.sh" ;;
     *) usage ;;

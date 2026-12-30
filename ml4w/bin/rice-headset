@@ -1,0 +1,230 @@
+#!/usr/bin/python3
+"""Bluetooth headset sound: music quality on every connect, a Music / Call switch and a repair.
+
+rice-ml4w headset               which headset, which sound profile, which are possible
+rice-ml4w headset music|call    music quality without microphone | call quality with microphone
+rice-ml4w headset repair        connected but silent, or it will not connect: pair it again from scratch
+
+The profile you last used for music is remembered per headset (rice-headset.json in the state folder)
+and chosen again when it connects. Nothing is changed while an app is recording, so calls are safe."""
+import json, os, re, select, subprocess as S, sys, time
+
+ENV = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "rice-ml4w", "rice-headset.json")
+CALL_TOOLS = ("meet-fix",)               # scripts that choose the call profile on purpose
+
+
+def run(*a, t=6):
+    try:
+        return S.run(a, stdin=S.DEVNULL, stdout=S.PIPE, stderr=S.DEVNULL, text=True, timeout=t, env=ENV).stdout
+    except (OSError, S.SubprocessError):
+        return ""
+
+
+def cards():
+    """[{card, label, active, profiles: [(name, priority)]}] of connected Bluetooth sound devices"""
+    out = []
+    for block in re.split(r"\n(?=Card #)", run("pactl", "list", "cards")):
+        n = re.search(r"^\tName: (bluez_card\.\S+)", block, re.M)
+        if not n:
+            continue
+        prof = [(p, int(r)) for p, r, av in re.findall(r"^\t\t((?:a2dp|headset)[\w-]*): .*?priority: (\d+)(?:, available: (\w+))?", block, re.M) if av != "no"]
+        lab = re.search(r'device\.(?:description|alias) = "(.*?)"', block)
+        act = re.search(r"^\tActive Profile: (\S+)", block, re.M)
+        out.append({"card": n[1], "label": lab[1] if lab else "Headset", "active": act[1] if act else "", "profiles": prof})
+    return out
+
+
+def load():
+    try:
+        d = json.load(open(STATE))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(c):
+    d = load()
+    if c["active"].startswith("a2dp") and d.get(c["card"]) != c["active"]:
+        d[c["card"]] = c["active"]
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE + ".new", "w") as f:
+            json.dump(d, f)
+        os.replace(STATE + ".new", STATE)
+
+
+def best(c, kind):
+    p = sorted((x for x in c["profiles"] if x[0].startswith(kind)), key=lambda x: -x[1])
+    names = [x[0] for x in p]
+    saved = load().get(c["card"])
+    return saved if kind == "a2dp" and saved in names else names[0] if names else None
+
+
+def choose(c, kind):
+    want = best(c, kind)
+    if want and want != c["active"]:
+        run("pactl", "set-card-profile", c["card"], want)
+    return want
+
+
+def busy():
+    if run("pactl", "list", "short", "source-outputs").splitlines():
+        return True
+    return any(run("pgrep", "-u", str(os.getuid()), "-f", x).strip() for x in CALL_TOOLS)
+
+
+def public(cs):
+    c = cs[0] if cs else None
+    return json.dumps({"connected": bool(c), "label": c["label"] if c else "", "profile": c["active"] if c else "",
+                       "mode": "" if not c else "call" if c["active"].startswith("headset") else "music" if c["active"].startswith("a2dp") else "off",
+                       "music": bool(c and best(c, "a2dp")), "call": bool(c and best(c, "headset"))})
+
+
+def watch():
+    """for the bar: one JSON line per change; 'music' or 'call' on stdin switches"""
+    sub, last, known, due, wait = None, None, {}, 0, 0
+    first = True
+    while True:
+        if sub is None or sub.poll() is not None:
+            time.sleep(wait)                          # the sound server may restart
+            wait = 3
+            sub = S.Popen(["pactl", "subscribe"], stdout=S.PIPE, stderr=S.DEVNULL, env=ENV)
+            os.set_blocking(sub.stdout.fileno(), False)
+            due = time.time()
+        r, _, _ = select.select([sub.stdout, sys.stdin], [], [], max(0.0, due - time.time()) if due else 60)
+        if sys.stdin in r:
+            line = sys.stdin.readline()
+            if not line:
+                sub.terminate()
+                return
+            for c in cards()[:1]:
+                choose(c, "headset" if line.strip() == "call" else "a2dp")
+            due = time.time() + 0.3
+        if sub.stdout in r:
+            data = sub.stdout.read() or b""
+            if not data and sub.poll() is not None:
+                continue
+            if b"card" in data and not due:
+                due = time.time() + 0.4
+        if not due or time.time() < due:
+            continue
+        due, now, cs = 0, time.time(), cards()
+        for c in cs:
+            k = known.get(c["card"])
+            if k is None:
+                known[c["card"]] = k = {"since": now, "set": first}      # already there when we start: leave it
+                if first:
+                    remember(c)
+            if not k["set"]:
+                if now - k["since"] < 1.5:
+                    due = k["since"] + 1.6
+                else:
+                    k["set"] = True
+                    if not busy():
+                        choose(c, "a2dp")
+                        due = now + 0.5
+            elif now - k["since"] > 6:
+                remember(c)                           # you picked another one yourself
+        for gone in set(known) - {c["card"] for c in cs}:
+            del known[gone]
+        first = False
+        line = public(cs)
+        if line != last:
+            last = line
+            print(line, flush=True)
+
+
+# ------------------------------------------------------------------------------------------- repair
+def bt(*a, t=8):
+    return run("bluetoothctl", *a, t=t)
+
+
+def audio_devices():
+    r = []
+    for mac, name in re.findall(r"^Device (\S+) (.+)$", bt("devices"), re.M):
+        i = bt("info", mac)
+        if "Paired: yes" in i and re.search(r"Icon: audio|Audio Sink|Headset|Handsfree", i):
+            r.append((mac, name))
+    return r
+
+
+def repair(pick):
+    devs = [d for d in audio_devices() if not pick or pick.lower() in d[1].lower()]
+    if len(devs) != 1:
+        print("No paired headset found. Pair it in the Bluetooth manager (icon in the bar)." if not devs else
+              "Which one?  rice-ml4w headset repair NAME\n" + "\n".join("  " + d[1] for d in devs))
+        return 1
+    mac, name = devs[0]
+    has_card = lambda: mac.replace(":", "_") in run("pactl", "list", "short", "cards")
+    bt("disconnect", mac)
+    bt("power", "off"); time.sleep(2); bt("power", "on"); time.sleep(2)
+    scan = S.Popen(["bluetoothctl", "--timeout", "140", "scan", "on"], stdin=S.DEVNULL, stdout=S.DEVNULL, stderr=S.DEVNULL)
+    try:
+        print(f">>> Put {name} into pairing mode now (waiting up to 90 s)", flush=True)
+        end = time.time() + 90
+        while "RSSI" not in bt("info", mac):
+            if time.time() > end:
+                print("Not found in pairing mode. The old pairing was kept.")
+                return 1
+            time.sleep(2)
+        print("Found it, pairing again", flush=True)
+        bt("remove", mac)
+        end = time.time() + 20
+        while mac not in bt("devices") and time.time() < end:
+            time.sleep(1)
+        for _ in range(3):
+            bt("--agent", "NoInputNoOutput", "pair", mac, t=25)
+            if "Paired: yes" in bt("info", mac):
+                break
+            time.sleep(2)
+        bt("trust", mac)
+        for n in range(3):
+            bt("connect", mac, t=15)
+            end = time.time() + 8
+            while not has_card() and time.time() < end:
+                time.sleep(1)
+            if has_card():
+                break
+            if n == 1:
+                run("systemctl", "--user", "restart", "wireplumber", t=15); time.sleep(4)
+    finally:
+        scan.terminate()
+    if not has_card():
+        print("Paired, but still no sound. Reset the headset (see its manual) and run this again.")
+        return 1
+    time.sleep(2)
+    for c in cards():
+        if mac.replace(":", "_") in c["card"]:
+            choose(c, "a2dp")
+    print("Works again.")
+    return status()
+
+
+def status():
+    cs = cards()
+    if not cs:
+        con = [n for m, n in audio_devices() if "Connected: yes" in bt("info", m)]
+        print(f"{con[0]}: connected, but WITHOUT SOUND. Run:  rice-ml4w headset repair" if con else "No Bluetooth headset connected.")
+        return 1 if con else 0
+    for c in cs:
+        print(f"{c['label']}\n  now:      {c['active']}\n  music:    {best(c, 'a2dp')}\n  call:     {best(c, 'headset')}\n  possible: {', '.join(p[0] for p in c['profiles'])}")
+    return 0
+
+
+a = sys.argv[1:] or ["status"]
+if a[0] == "watch":
+    try:
+        watch()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+elif a[0] in ("music", "call"):
+    cs = cards()
+    if cs:
+        choose(cs[0], "a2dp" if a[0] == "music" else "headset"); time.sleep(1)
+    sys.exit(status())
+elif a[0] == "repair":
+    sys.exit(repair(" ".join(a[1:])))
+elif a[0] == "status":
+    sys.exit(status())
+else:
+    print(__doc__.strip())

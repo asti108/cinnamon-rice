@@ -72,6 +72,14 @@ Overlay {
                 Level { visible: Audio.available; icon: Audio.muted ? Icons.volOff : Icons.volHigh; muted: Audio.muted; value: Audio.volume; onIconClicked: Audio.toggleMute(); onChanged: v => Audio.setVolume(v) }
                 Level { visible: Hardware.mic >= 0; icon: Hardware.micMuted ? Icons.micOff : Icons.mic; muted: Hardware.micMuted; value: Math.max(0, Hardware.mic); onIconClicked: Hardware.toggleMic(); onChanged: v => Hardware.setMic(v) }
 
+                RowLayout {
+                    visible: Headset.connected
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Txt { text: Headset.label; Layout.fillWidth: true; elide: Text.ElideRight }
+                    PillButton { text: "Music"; active: Headset.mode === "music"; onClicked: Headset.set("music") }
+                    PillButton { visible: Headset.canCall; text: "Call"; active: Headset.mode === "call"; onClicked: Headset.set("call") }
+                }
                 Repeater {
                     model: Hardware.sinks.length > 1 ? Hardware.sinks : []
                     delegate: PillButton {

@@ -33,10 +33,13 @@ Singleton {
     readonly property string barMode: ["pill", "fullwidth"].indexOf(look.bar) >= 0 ? look.bar : "expanded"
     readonly property var dockApps: Array.isArray(data.dockApps) ? data.dockApps : []
     // tray icons left out of the bar: part of the app's name or icon name (rice-ml4w tray)
-    readonly property var trayHide: Array.isArray(data.trayHide) ? data.trayHide : ["mintreport"]
+    readonly property var trayHide: Array.isArray(data.trayHide) ? data.trayHide : ["mintreport", "xsi-run"]
+    readonly property var trayShow: Array.isArray(data.trayShow) ? data.trayShow : []
     function trayHidden(names): bool {
         const all = names.map(n => String(n || "").toLowerCase());
-        return trayHide.some(h => h && all.some(n => n.indexOf(String(h).toLowerCase()) >= 0));
+        const hit = list => list.some(h => h && all.some(n => n.indexOf(String(h).toLowerCase()) >= 0));
+        // blueman: the bar has its own Bluetooth button
+        return !hit(trayShow) && hit(trayHide.concat(["blueman"]));
     }
     readonly property string wallpaper: str(look.wallpaper, "")
     readonly property bool use24h: data.clock24h !== false

@@ -89,6 +89,7 @@ Scope {
             return SystemTray.items.values.map(i => row(Config.trayHidden([i.id, i.title, i.icon]), i.id, i.icon, i.onlyMenu ? "menu only" : i.hasMenu ? "click, menu" : "click"))
                 .concat(XappTray.items.map(i => row(Config.trayHidden([i.id, i.name, i.icon]), i.id.split(" ")[0].replace("org.x.StatusIcon.", "") , i.icon, "Mint icon"))).join("\n");
         }
+        function headset(): string { return Headset.connected ? Headset.mode : "none"; }
         function xapptray(): string { return String(XappTray.items.length); }
         function playlist(): string { return String(Player.playlist.length); }
         function clearplayer(): void { Player.clear(); }
