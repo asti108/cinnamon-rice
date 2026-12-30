@@ -620,6 +620,30 @@ def daemon_main():
             self.retries[wid] = n + 1
             self.move_resize(wid, tgt)
 
+        def gather(self, desk):
+            """Bring every ordinary window of a workspace back into the tiling: maximized, half-screen and
+            floated ones too. Dialogs, float_classes, always-on-top and fullscreen windows stay as they are."""
+            mv, mh = "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"
+            changed = False
+            for wid, c in self.clients.items():
+                if c["desktop"] != desk or not self.is_normal(c) or c["transient"] or self.rule_float(c):
+                    continue
+                if wid in self.user_float:
+                    self.user_float.discard(wid)
+                    changed = True
+                if (mv in c["state"] or mh in c["state"]) and self.listed(c) and "_NET_WM_STATE_FULLSCREEN" not in c["state"]:
+                    self.set_state(wid, 0, mv, mh)
+                    c["state"] = c["state"] - {mv, mh}
+                    changed = True
+                self.place_in_order(c)
+            for wid in self.tiled(desk):
+                t, cur = self.targets.pop(wid, None), self.frame_rect(wid)
+                if not t or not cur or any(abs(a - b) > 12 for a, b in zip(cur, t)):
+                    changed = True              # it was not where the tiling wants it
+                self.retries[wid] = 0
+            self.dirty.add(desk)
+            return changed
+
         # ---------------------------------------------------------------- commands
         def visible_windows(self):
             out = []
@@ -690,12 +714,30 @@ def daemon_main():
                 self.paused = not self.paused if not args else args[0] in ("on", "1", "true")
                 self.save_persist()
                 if not self.paused:
+                    self.gather(desk)
                     self.targets.clear()
                     self.mark_all_dirty()
                 return "ok"
             if op == "retile":
                 self.targets.clear()
                 self.mark_all_dirty()
+                return "ok"
+            if op == "tile":
+                # the mouse buttons: afterwards the windows of this workspace ARE tiled
+                was_paused, self.paused = self.paused, False
+                changed = self.gather(desk) or was_paused
+                cur = self.layout_of(desk)
+                if args and args[0] in ("tall", "grid", "monocle"):
+                    new = args[0]
+                elif cur == "monocle":
+                    new = "tall"                # one on another -> side by side
+                else:                           # first click tiles, the next ones change the layout
+                    new = cur if changed else ("grid" if cur == "tall" else "tall")
+                self.persist["layouts"][str(desk)] = new
+                self.save_persist()
+                if was_paused:
+                    self.targets.clear()
+                    self.mark_all_dirty()
                 return "ok"
             if op == "layout":
                 order = ["tall", "grid", "monocle"]

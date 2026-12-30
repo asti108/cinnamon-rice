@@ -133,9 +133,9 @@ Overlay {
             RowLayout {
                 spacing: 6
                 visible: Wm.online
-                IconButton { icon: Icons.layoutTall; size: 30; active: Wm.layout === "tall" && !Wm.paused; onClicked: Wm.command("layout tall") }
-                IconButton { icon: Icons.layoutGrid; size: 30; active: Wm.layout === "grid" && !Wm.paused; onClicked: Wm.command("layout grid") }
-                IconButton { icon: Icons.layoutMono; size: 30; active: Wm.layout === "monocle" && !Wm.paused; onClicked: Wm.command("layout monocle") }
+                IconButton { icon: Icons.layoutTall; size: 30; active: Wm.layout === "tall" && !Wm.paused; onClicked: Wm.command("tile tall") }
+                IconButton { icon: Icons.layoutGrid; size: 30; active: Wm.layout === "grid" && !Wm.paused; onClicked: Wm.command("tile grid") }
+                IconButton { icon: Icons.layoutMono; size: 30; active: Wm.layout === "monocle" && !Wm.paused; onClicked: Wm.command("tile monocle") }
                 IconButton { icon: Icons.pause; size: 30; active: Wm.paused; onClicked: Wm.command("pause") }
             }
             Item { Layout.fillHeight: true }

@@ -245,6 +245,12 @@ def t_tiling():
     key("super+g"); time.sleep(0.7); check("tiling", "Super+G: next layout", state().get("layout") != "tall", str(state().get("layout")))
     wm("layout", "monocle"); time.sleep(0.8); check("tiling", "monocle: full size", all(geo(x)[2] > SW * 0.9 for x in w), str([geo(x) for x in w]))
     wm("layout", "tall"); time.sleep(0.6)
+    # windows one on another must become tiled with one press of the layout button
+    apart = lambda: len({geo(x)[:2] for x in w}) == 3
+    wm("layout", "monocle"); time.sleep(0.8); wm("tile"); time.sleep(1); check("tiling", "tiling button: stacked windows side by side", apart(), str([geo(x) for x in w]))
+    key("super+m"); time.sleep(0.8); wm("tile"); time.sleep(1.2); check("tiling", "tiling button: maximized window joins", apart() and all(geo(x)[2] < SW - 20 for x in w), str([geo(x) for x in w]))
+    wm("pause"); time.sleep(0.5); wm("tile"); time.sleep(1); check("tiling", "tiling button: works while paused", not state().get("paused"))
+    wm("layout", "tall"); time.sleep(0.6)
     act = state().get("activeId")
     key("super+t"); time.sleep(0.7); check("tiling", "Super+T: floats", state().get("windows") == 2, str(state().get("windows")))
     key("super+t"); time.sleep(0.7); check("tiling", "Super+T: tiles again", state().get("windows") == 3, str(state().get("windows")))

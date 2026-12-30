@@ -90,6 +90,7 @@ Item {
                 MediaMini { Layout.maximumWidth: 170 }
                 Tray { barWindow: root.barWindow }
                 NetWidget {}
+                IconButton { icon: Icons.bluetooth; size: 24; iconSize: 15; fg: Theme.blue; onClicked: Quickshell.execDetached([Config.bin("rice-launch"), "Bluetooth", "blueman-manager"]) }
                 AudioWidget {}
                 BatteryWidget {}
             }

@@ -10,6 +10,6 @@ IconButton {
         : Wm.layout === "grid" ? Icons.layoutGrid : Wm.layout === "monocle" ? Icons.layoutMono : Icons.layoutTall
     fg: Wm.paused ? Theme.orange : Theme.fg3
     visible: Wm.online
-    onClicked: Wm.command("layout next")
+    onClicked: Wm.command("tile")
     onRightClicked: Wm.command("pause")
 }

@@ -95,6 +95,7 @@ Singleton {
     readonly property string image: g(0xf02e9)
     readonly property string moon: g(0xf0594)
     readonly property string sun: g(0xf0599)
+    readonly property string bluetooth: g(0xf00af)
     readonly property string cog: g(0xf0493)
     readonly property string camera: g(0xf0100)
     readonly property string brightness: g(0xf00df)

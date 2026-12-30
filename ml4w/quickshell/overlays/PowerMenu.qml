@@ -72,9 +72,9 @@ Overlay {
                     Column {
                         anchors.centerIn: parent
                         spacing: 8
-                        Glyph { anchors.horizontalCenter: parent.horizontalCenter; text: btn.modelData.icon; size: 38; color: btn.isSel && Theme.selText }
-                        Txt { anchors.horizontalCenter: parent.horizontalCenter; text: pm.armed === btn.index ? "Again?" : btn.modelData.label; color: btn.isSel && Theme.selText }
-                        Txt { anchors.horizontalCenter: parent.horizontalCenter; text: btn.modelData.key; color: btn.isSel && Theme.selText2; font.pixelSize: Theme.fontSmall }
+                        Glyph { anchors.horizontalCenter: parent.horizontalCenter; text: btn.modelData.icon; size: 38; color: btn.isSel ? Theme.selText : btn.modelData.color }
+                        Txt { anchors.horizontalCenter: parent.horizontalCenter; text: pm.armed === btn.index ? "Again?" : btn.modelData.label; color: btn.isSel ? Theme.selText : Theme.fg0 }
+                        Txt { anchors.horizontalCenter: parent.horizontalCenter; text: btn.modelData.key; color: btn.isSel ? Theme.selText2 : Theme.fg2; font.pixelSize: Theme.fontSmall }
                     }
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.trigger(btn.index) }
                 }

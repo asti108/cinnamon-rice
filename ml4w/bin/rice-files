@@ -32,8 +32,12 @@ def came(before, seconds):
     while time.time() < end:
         if windows() - before:
             return True
-        time.sleep(0.4)
+        time.sleep(0.15)
     return False
+
+
+def running():
+    return bool(text("pgrep", "-u", str(UID), "-x", "nemo").strip())
 
 
 def processes():
@@ -73,6 +77,8 @@ def main():
         return 0
     if p.poll():
         log(f"nemo ended with code {p.returncode}"); tell("Files did not start", f"It ended with code {p.returncode}"); return 1
+    if p.poll() == 0 and not running():
+        return 0                                            # opened and closed again at once: not stuck
     lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "rice-ml4w-files.lock")
     import fcntl
     f = open(lock, "w")
@@ -82,9 +88,9 @@ def main():
         return 0
     tell("Files is not responding", "Repairing it, this takes a few seconds")
     fixed = None
-    running = processes()
+    helpers = processes()
     for name in HELPERS:
-        pid = running.get(name)
+        pid = helpers.get(name)
         if not pid:
             continue
         try:
@@ -101,8 +107,8 @@ def main():
     if not fixed and "->" not in text("gio", "mount", "-l", t=4).replace("-> file://", ""):
         if text("systemctl", "--user", "is-active", "gvfs-daemon.service").strip() == "active":
             text("systemctl", "--user", "restart", "gvfs-daemon.service", t=15)
-        elif running.get("gvfsd"):
-            os.kill(running["gvfsd"], signal.SIGKILL)
+        elif helpers.get("gvfsd"):
+            os.kill(helpers["gvfsd"], signal.SIGKILL)
         if came(before, 4):
             fixed = "gvfsd"
         elif not before:                                    # no window of Files open: start it afresh

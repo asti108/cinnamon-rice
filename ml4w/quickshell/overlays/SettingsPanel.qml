@@ -123,9 +123,9 @@ Overlay {
                     Layout.fillWidth: true
                     spacing: 6
                     Txt { text: "Layout"; Layout.fillWidth: true }
-                    PillButton { text: "Tall"; active: Wm.layout === "tall"; onClicked: Wm.command("layout tall") }
-                    PillButton { text: "Grid"; active: Wm.layout === "grid"; onClicked: Wm.command("layout grid") }
-                    PillButton { text: "Mono"; active: Wm.layout === "monocle"; onClicked: Wm.command("layout monocle") }
+                    PillButton { text: "Tall"; active: Wm.layout === "tall"; onClicked: Wm.command("tile tall") }
+                    PillButton { text: "Grid"; active: Wm.layout === "grid"; onClicked: Wm.command("tile grid") }
+                    PillButton { text: "Mono"; active: Wm.layout === "monocle"; onClicked: Wm.command("tile monocle") }
                 }
 
                 Section { text: "Way back" }

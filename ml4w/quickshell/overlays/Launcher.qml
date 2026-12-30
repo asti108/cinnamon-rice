@@ -242,7 +242,7 @@ Overlay {
                             visible: d.modelData.kind !== "app"
                             text: d.modelData.icon || ""
                             size: 22
-                            color: d.index === launcher.sel && Theme.selText
+                            color: d.index === launcher.sel ? Theme.selText : Theme.fg
                         }
                     }
                     Column {
